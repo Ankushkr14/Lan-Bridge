@@ -9,12 +9,20 @@ import {
 import { PeerConnectionManager, type PeerConnectionStatus } from './webrtc/PeerConnectionManager'
 import { SignalingClient, type SignalingStatus } from './webrtc/SignalingClient'
 import { createRandomId } from './utils/randomId'
+import { Brand } from './Brand'
+import HomePage from './HomePage'
 import './App.css'
 
 const DEVICE_ID_STORAGE_KEY = 'lan-bridge-device-id'
 const ROOM_CODE_STORAGE_KEY = 'lan-bridge-room-code'
 const VISITOR_ID_STORAGE_KEY = 'lan-bridge-visitor-id'
 const VISITOR_ID_PATTERN = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i
+type VisitorCountStatus = 'loading' | 'ready' | 'setup' | 'unavailable'
+
+interface VisitorCount {
+  count: number | null
+  status: VisitorCountStatus
+}
 
 function getSignalingUrl(): string {
   const configuredUrl = import.meta.env.VITE_SIGNALING_URL?.trim()
@@ -40,6 +48,53 @@ function getVisitorId(): string {
   const visitorId = createRandomId()
   window.localStorage.setItem(VISITOR_ID_STORAGE_KEY, visitorId)
   return visitorId
+}
+
+function useVisitorCount(): VisitorCount {
+  const [count, setCount] = useState<number | null>(null)
+  const [status, setStatus] = useState<VisitorCountStatus>('loading')
+
+  useEffect(() => {
+    const controller = new AbortController()
+    void (async () => {
+      try {
+        const response = await fetch(getVisitorApiUrl(), {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ visitorId: getVisitorId() }),
+          signal: controller.signal,
+        })
+        const result = await response.json() as {
+          error?: unknown
+          uniqueVisitors?: unknown
+        }
+        if (result.error === 'not_configured') {
+          setStatus('setup')
+          return
+        }
+        if (!response.ok) throw new Error('Visitor count request failed.')
+        if (
+          typeof result.uniqueVisitors !== 'number' ||
+          !Number.isSafeInteger(result.uniqueVisitors) ||
+          result.uniqueVisitors < 0
+        ) {
+          throw new Error('Visitor count returned an invalid total.')
+        }
+        setCount(result.uniqueVisitors)
+        setStatus('ready')
+      } catch {
+        if (!controller.signal.aborted) setStatus('unavailable')
+      }
+    })()
+    return () => controller.abort()
+  }, [])
+
+  return { count, status }
+}
+
+function isWorkspaceRoute(): boolean {
+  return window.location.hash === '#app' ||
+    Boolean(new URLSearchParams(window.location.search).get('code'))
 }
 
 function getConnectionLabel(status: SignalingStatus): string {
@@ -73,17 +128,19 @@ function formatSpeed(bytesPerSecond: number): string {
   return `${formatBytes(bytesPerSecond)}/s`
 }
 
-function App() {
+interface WorkspaceProps {
+  visitorCount: number | null
+  visitorCountStatus: VisitorCountStatus
+  onHome: () => void
+}
+
+function Workspace({ visitorCount, visitorCountStatus, onHome }: WorkspaceProps) {
   const [status, setStatus] = useState<SignalingStatus>('connecting')
   const [peers, setPeers] = useState<PeerSummary[]>([])
   const [peerStatuses, setPeerStatuses] = useState<Record<string, PeerConnectionStatus>>({})
   const [peerRoutes, setPeerRoutes] = useState<Record<string, string>>({})
   const [remoteStreams, setRemoteStreams] = useState<Record<string, MediaStream>>({})
   const [transfers, setTransfers] = useState<TransferView[]>([])
-  const [visitorCount, setVisitorCount] = useState<number | null>(null)
-  const [visitorCountStatus, setVisitorCountStatus] = useState<
-    'loading' | 'ready' | 'setup' | 'unavailable'
-  >('loading')
   const [roomCode, setRoomCode] = useState(
     () => window.localStorage.getItem(ROOM_CODE_STORAGE_KEY) ?? '',
   )
@@ -292,41 +349,6 @@ function App() {
   }, [client, transferManager])
 
   useEffect(() => {
-    const controller = new AbortController()
-    void (async () => {
-      try {
-        const response = await fetch(getVisitorApiUrl(), {
-          method: 'POST',
-          headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ visitorId: getVisitorId() }),
-          signal: controller.signal,
-        })
-        const result = await response.json() as {
-          error?: unknown
-          uniqueVisitors?: unknown
-        }
-        if (result.error === 'not_configured') {
-          setVisitorCountStatus('setup')
-          return
-        }
-        if (!response.ok) throw new Error('Visitor count request failed.')
-        if (
-          typeof result.uniqueVisitors !== 'number' ||
-          !Number.isSafeInteger(result.uniqueVisitors) ||
-          result.uniqueVisitors < 0
-        ) {
-          throw new Error('Visitor count returned an invalid total.')
-        }
-        setVisitorCount(result.uniqueVisitors)
-        setVisitorCountStatus('ready')
-      } catch {
-        if (!controller.signal.aborted) setVisitorCountStatus('unavailable')
-      }
-    })()
-    return () => controller.abort()
-  }, [])
-
-  useEffect(() => {
     const url = new URL(window.location.href)
     if (!url.searchParams.has('code')) return
     url.searchParams.delete('code')
@@ -502,13 +524,16 @@ function App() {
   const activeDevices = activePeers()
 
   return (
-    <main className="app-shell">
+    <main className="app-shell workspace-shell">
       <header className="topbar">
-        <a className="brand" href="/" aria-label="LAN Bridge home">
-          <span className="brand-mark" aria-hidden="true">↗</span>
-          <span>lan<span className="brand-light">bridge</span></span>
-        </a>
+        <Brand />
         <div className="topbar-right">
+          <button className="workspace-home-button" type="button" onClick={onHome}>
+            <svg aria-hidden="true" viewBox="0 0 20 20" fill="none">
+              <path d="m3.5 9 6.5-5.5L16.5 9v7a1 1 0 0 1-1 1h-4v-5H8.5v5h-4a1 1 0 0 1-1-1V9Z" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" />
+            </svg>
+            Home
+          </button>
           <span className={`connection-pill connection-${status}`}>
             <span className="connection-dot" />
             {getConnectionLabel(status)}
@@ -519,10 +544,10 @@ function App() {
 
       <section className="intro">
         <div>
-          <p className="eyebrow">PRIVATE BY DESIGN</p>
-          <h1>Send files, simply.</h1>
+          <p className="eyebrow">YOUR PRIVATE SHARING SPACE</p>
+          <h1>Send files between devices.</h1>
           <p className="intro-copy">
-            Connect your devices, then choose what to send.
+            Create a room here, join it from your other device, then choose what to send.
           </p>
         </div>
       </section>
@@ -570,7 +595,7 @@ function App() {
               </div>
             ) : (
               <button className="button button-primary create-room-button" type="button" onClick={() => client.createRoom()}>
-                Create code
+                Create room
               </button>
             )}
           </section>
@@ -1103,6 +1128,46 @@ function App() {
         </a>
       </footer>
     </main>
+  )
+}
+
+function App() {
+  const [showWorkspace, setShowWorkspace] = useState(isWorkspaceRoute)
+  const { count: visitorCount, status: visitorCountStatus } = useVisitorCount()
+
+  useEffect(() => {
+    const syncRoute = () => setShowWorkspace(isWorkspaceRoute())
+    window.addEventListener('hashchange', syncRoute)
+    window.addEventListener('popstate', syncRoute)
+    return () => {
+      window.removeEventListener('hashchange', syncRoute)
+      window.removeEventListener('popstate', syncRoute)
+    }
+  }, [])
+
+  const openWorkspace = () => {
+    window.history.pushState(null, '', '#app')
+    setShowWorkspace(true)
+    window.scrollTo(0, 0)
+  }
+  const openHome = () => {
+    window.history.pushState(null, '', '/')
+    setShowWorkspace(false)
+    window.scrollTo(0, 0)
+  }
+
+  return showWorkspace ? (
+    <Workspace
+      visitorCount={visitorCount}
+      visitorCountStatus={visitorCountStatus}
+      onHome={openHome}
+    />
+  ) : (
+    <HomePage
+      visitorCount={visitorCount}
+      visitorCountStatus={visitorCountStatus}
+      onStartSharing={openWorkspace}
+    />
   )
 }
 
