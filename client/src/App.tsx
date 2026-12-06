@@ -204,7 +204,7 @@ function App() {
             setPeerRoutes((current) => ({ ...current, [remotePeerId]: route }))
           },
           (remotePeerId, channel) => {
-            const remoteDeviceId = roomPeersRef.current.get(remotePeerId)?.deviceId ?? remotePeerId
+            const remoteDeviceId = roomPeersRef.current.get(remotePeerId)?.deviceId ?? null
             transferManager.attachChannel(remotePeerId, channel, remoteDeviceId)
           },
           (remotePeerId, stream) => {

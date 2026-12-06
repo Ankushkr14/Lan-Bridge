@@ -213,9 +213,10 @@ export class FileTransferManager {
     return this.initializationPromise
   }
 
-  attachChannel(peerId: string, channel: RTCDataChannel, peerDeviceId: string): void {
+  attachChannel(peerId: string, channel: RTCDataChannel, peerDeviceId: string | null): void {
     this.channels.set(peerId, channel)
-    this.peerDeviceIds.set(peerId, peerDeviceId)
+    if (peerDeviceId) this.peerDeviceIds.set(peerId, peerDeviceId)
+    else this.peerDeviceIds.delete(peerId)
     for (const transfer of this.incoming.values()) {
       if (transfer.senderDeviceId !== peerDeviceId) continue
       const previousChannel = transfer.channel
@@ -407,7 +408,7 @@ export class FileTransferManager {
 
   private async handleChannelOpen(
     peerId: string,
-    peerDeviceId: string,
+    peerDeviceId: string | null,
     channel: RTCDataChannel,
   ): Promise<void> {
     await this.initialize()
@@ -447,7 +448,7 @@ export class FileTransferManager {
   }
 
   private async pausePeer(
-    peerDeviceId: string,
+    peerDeviceId: string | null,
     peerId: string,
     channel: RTCDataChannel,
   ): Promise<void> {

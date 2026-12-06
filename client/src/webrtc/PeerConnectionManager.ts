@@ -52,7 +52,8 @@ export class PeerConnectionManager {
       existing &&
       existing.connection.connectionState !== 'failed' &&
       existing.connection.connectionState !== 'disconnected' &&
-      existing.connection.connectionState !== 'closed'
+      existing.connection.connectionState !== 'closed' &&
+      existing.dataChannel?.readyState !== 'closed'
     ) return
     if (existing) {
       for (const sender of existing.screenSenders) sender.track?.stop()
@@ -224,7 +225,9 @@ export class PeerConnectionManager {
 
     connection.addEventListener('connectionstatechange', () => {
       const state = connection.connectionState
-      if (state === 'connected' || state === 'disconnected' || state === 'failed') {
+      if (state === 'connected' && session.dataChannel?.readyState === 'open') {
+        this.onStatus(peerId, 'connected')
+      } else if (state === 'disconnected' || state === 'failed') {
         this.onStatus(peerId, state)
       }
       if (state === 'connected') {
@@ -251,7 +254,12 @@ export class PeerConnectionManager {
     channel.binaryType = 'arraybuffer'
     channel.addEventListener('open', () => this.onStatus(peerId, 'connected'))
     channel.addEventListener('close', () => {
-      this.onStatus(peerId, 'disconnected')
+      if (session.dataChannel === channel) {
+        this.onStatus(peerId, 'disconnected')
+        if (session.connection.connectionState === 'connected') {
+          this.scheduleReconnect(peerId, 1000)
+        }
+      }
       if (
         session.connection.connectionState === 'disconnected' ||
         session.connection.connectionState === 'failed'
