@@ -839,7 +839,8 @@ export class FileTransferManager {
     channel: RTCDataChannel,
     data: unknown,
   ): Promise<void> {
-    if (this.channels.get(peerId) !== channel) return
+    if (channel.readyState !== 'open') return
+    this.channels.set(peerId, channel)
     if (typeof data === 'string') {
       await this.handleControl(peerId, channel, data)
       return
