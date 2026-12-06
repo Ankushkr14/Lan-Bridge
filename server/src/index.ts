@@ -1,22 +1,135 @@
-import { createServer, type IncomingMessage } from "node:http";
+import {
+  createServer,
+  type IncomingMessage,
+  type ServerResponse,
+} from "node:http";
 import { networkInterfaces } from "node:os";
 import { WebSocketServer, WebSocket, type RawData } from "ws";
 import type { SignalMessage } from "@lan-bridge/shared";
 import { LobbyManager } from "./LobbyManager.js";
 import { Heartbeat } from "./Heartbeat.js";
+import { registerUniqueVisitor } from "./VisitorCounter.js";
 
 const port = Number(process.env.PORT ?? 3001);
 const host = process.env.HOST ?? "0.0.0.0";
+const localVisitorOrigins = "http://localhost:5173,http://127.0.0.1:5173";
+const visitorCounterOrigins = new Set(
+  (process.env.VISITOR_COUNTER_ORIGINS ??
+    (process.env.NODE_ENV === "production" ? "" : localVisitorOrigins))
+    .split(",")
+    .map((origin) => origin.trim())
+    .filter(Boolean),
+);
 
 const httpServer = createServer((request, response) => {
+  void handleHttpRequest(request, response).catch((error: unknown) => {
+    console.error(
+      "HTTP request failed:",
+      error instanceof Error ? error.message : "unknown error",
+    );
+    if (!response.headersSent) response.writeHead(500);
+    response.end();
+  });
+});
+
+async function handleHttpRequest(
+  request: IncomingMessage,
+  response: ServerResponse,
+): Promise<void> {
   if (request.url === "/health") {
     response.writeHead(200, { "content-type": "application/json" });
     response.end(JSON.stringify({ status: "ok" }));
     return;
   }
+
+  if (request.url === "/api/visitors") {
+    await handleVisitorCounter(request, response);
+    return;
+  }
+
   response.writeHead(404);
   response.end();
-});
+}
+
+async function handleVisitorCounter(
+  request: IncomingMessage,
+  response: ServerResponse,
+): Promise<void> {
+  const origin = request.headers.origin;
+  if (!origin || !visitorCounterOrigins.has(origin)) {
+    response.writeHead(403, { "content-type": "application/json" });
+    response.end(JSON.stringify({ error: "Origin is not allowed." }));
+    return;
+  }
+
+  response.setHeader("Access-Control-Allow-Origin", origin);
+  response.setHeader("Access-Control-Allow-Methods", "POST, OPTIONS");
+  response.setHeader("Access-Control-Allow-Headers", "Content-Type");
+  response.setHeader("Access-Control-Max-Age", "600");
+  response.setHeader("Vary", "Origin");
+  response.setHeader("Cache-Control", "no-store");
+
+  if (request.method === "OPTIONS") {
+    response.writeHead(204);
+    response.end();
+    return;
+  }
+  if (request.method !== "POST") {
+    response.writeHead(405, { allow: "POST, OPTIONS" });
+    response.end();
+    return;
+  }
+  if (!request.headers["content-type"]?.startsWith("application/json")) {
+    response.writeHead(415, { "content-type": "application/json" });
+    response.end(JSON.stringify({ error: "Expected a JSON request." }));
+    return;
+  }
+
+  let rawBody = "";
+  for await (const chunk of request) {
+    rawBody += chunk.toString();
+    if (rawBody.length > 1024) {
+      request.resume();
+      response.writeHead(413, { "content-type": "application/json" });
+      response.end(JSON.stringify({ error: "Request body is too large." }));
+      return;
+    }
+  }
+
+  let body: unknown;
+  try {
+    body = JSON.parse(rawBody);
+  } catch {
+    response.writeHead(400, { "content-type": "application/json" });
+    response.end(JSON.stringify({ error: "Invalid JSON request." }));
+    return;
+  }
+
+  const visitorId = body && typeof body === "object" && "visitorId" in body
+    ? body.visitorId
+    : undefined;
+  if (
+    typeof visitorId !== "string" ||
+    !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(visitorId)
+  ) {
+    response.writeHead(400, { "content-type": "application/json" });
+    response.end(JSON.stringify({ error: "Invalid visitor identifier." }));
+    return;
+  }
+
+  try {
+    const uniqueVisitors = await registerUniqueVisitor(visitorId);
+    response.writeHead(200, { "content-type": "application/json; charset=utf-8" });
+    response.end(JSON.stringify({ uniqueVisitors }));
+  } catch (error) {
+    console.error(
+      "Visitor counter unavailable:",
+      error instanceof Error ? error.message : "unknown error",
+    );
+    response.writeHead(503, { "content-type": "application/json; charset=utf-8" });
+    response.end(JSON.stringify({ error: "Visitor counter is temporarily unavailable." }));
+  }
+}
 
 const send = (socket: WebSocket, message: SignalMessage): void => {
   if (socket.readyState === WebSocket.OPEN) {

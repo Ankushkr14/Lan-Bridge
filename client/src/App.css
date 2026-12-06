@@ -904,11 +904,21 @@ select option {
 
 .footer {
   display: flex;
+  align-items: center;
   justify-content: space-between;
   gap: 12px;
   padding: 24px 2px 22px;
   color: #6f827e;
   font-size: 10px;
+}
+
+.footer a {
+  color: var(--mint);
+  text-decoration: none;
+}
+
+.footer a:hover {
+  text-decoration: underline;
 }
 
 .toast {

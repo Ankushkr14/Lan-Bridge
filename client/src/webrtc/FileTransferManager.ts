@@ -38,6 +38,7 @@ export interface TransferView {
   status: TransferStatus
   bytesTransferred: number
   totalBytes: number
+  speedBytesPerSecond?: number
   message?: string
   saveToFolder?: boolean
   downloads?: TransferDownload[]
@@ -59,6 +60,8 @@ interface IncomingTransfer {
   saveToFolder: boolean
   nextFileIndex: number
   offsets: Map<number, bigint>
+  lastProgressAckBytes: bigint
+  lastProgressAckAt: number
 }
 
 interface OutgoingTransfer {
@@ -70,6 +73,12 @@ interface OutgoingTransfer {
   cancelled: boolean
   abortController: AbortController
   generation: number
+}
+
+interface TransferRateSample {
+  bytes: number
+  timestamp: number
+  smoothedRate: number
 }
 
 interface ReceiveSink {
@@ -87,6 +96,8 @@ const LOW_WATER_MARK = 2 * 1024 * 1024
 export const MEMORY_DOWNLOAD_LIMIT = 100 * 1024 * 1024
 const CONTROL_MESSAGE_LIMIT = 48 * 1024
 const MAX_FILE_COUNT = 1000
+const PROGRESS_ACK_INTERVAL_MS = 200
+const PROGRESS_ACK_INTERVAL_BYTES = 256 * 1024
 
 function totalSize(files: FileManifest[]): number {
   return files.reduce((total, file) => total + Number(file.size), 0)
@@ -174,6 +185,7 @@ export class FileTransferManager {
   private readonly onError: (message: string) => void
   private readonly localDeviceId: string
   private readonly views = new Map<string, TransferView>()
+  private readonly progressRates = new Map<string, TransferRateSample>()
   private initializationPromise?: Promise<void>
   private receiveQueue = Promise.resolve()
 
@@ -216,6 +228,7 @@ export class FileTransferManager {
             ...current,
             peerId,
             status: 'paused',
+            speedBytesPerSecond: 0,
             message: 'Reconnecting and saving progress.',
           })
         }
@@ -230,9 +243,14 @@ export class FileTransferManager {
                 ...view,
                 status: 'paused',
                 bytesTransferred: Number(offsets.reduce((sum, offset) => sum + offset, 0n)),
+                speedBytesPerSecond: 0,
                 message: 'Connection restored. Resume to continue.',
               })
             }
+            this.resetProgressRate(
+              transfer.transferId,
+              Number(offsets.reduce((sum, offset) => sum + offset, 0n)),
+            )
           }).catch((error: unknown) => {
             this.onError(error instanceof Error ? error.message : 'Could not save transfer progress.')
           })
@@ -261,10 +279,14 @@ export class FileTransferManager {
           ...(previousChannel && previousChannel !== channel
             ? {
               status: 'paused',
+              speedBytesPerSecond: 0,
               message: 'Connection restored. Waiting for the receiver to resume.',
             }
             : {}),
         })
+        if (previousChannel && previousChannel !== channel) {
+          this.resetProgressRate(transferId, current.bytesTransferred)
+        }
       }
     }
     channel.addEventListener('message', (event) => {
@@ -335,6 +357,8 @@ export class FileTransferManager {
           saveToFolder: record.saveToFolder,
           nextFileIndex: 0,
           offsets: new Map(offsets.map((offset, index) => [index, offset])),
+          lastProgressAckBytes: offsets.reduce((sum, offset) => sum + offset, 0n),
+          lastProgressAckAt: performance.now(),
         }
         this.incoming.set(record.transferId, incoming)
         this.update({
@@ -445,8 +469,10 @@ export class FileTransferManager {
           peerId: '',
           status: 'paused',
           bytesTransferred,
+          speedBytesPerSecond: 0,
           message: 'Connection lost. Progress is saved; reconnect to resume.',
         })
+        this.resetProgressRate(transfer.transferId, bytesTransferred)
       }
     }
     for (const [transferId, transfer] of this.outgoing) {
@@ -458,8 +484,10 @@ export class FileTransferManager {
           ...view,
           peerId: '',
           status: 'paused',
+          speedBytesPerSecond: 0,
           message: 'Connection lost. Reconnect to resume sending.',
         })
+        this.resetProgressRate(transferId, view.bytesTransferred)
       }
     }
     if (this.channels.get(peerId) === channel) this.channels.delete(peerId)
@@ -483,6 +511,10 @@ export class FileTransferManager {
       throw new Error('Reconnect to the sending device before resuming.')
     }
     transfer.nextFileIndex = 0
+    const bytesTransferred = Number(offsets.reduce((sum, offset) => sum + offset, 0n))
+    this.resetProgressRate(transfer.transferId, bytesTransferred)
+    transfer.lastProgressAckBytes = BigInt(bytesTransferred)
+    transfer.lastProgressAckAt = performance.now()
     this.sendControl(transfer.channel, {
       type: 'FILE_BATCH_ACCEPT',
       transferId: transfer.transferId,
@@ -497,11 +529,74 @@ export class FileTransferManager {
         ...view,
         peerId: transfer.peerId,
         status: 'transferring',
-        bytesTransferred: Number(offsets.reduce((sum, offset) => sum + offset, 0n)),
+        bytesTransferred,
+        speedBytesPerSecond: 0,
         saveToFolder: transfer.saveToFolder,
         message: 'Waiting for the sender to resume.',
       })
     }
+  }
+
+  private receivedByteCount(transfer: IncomingTransfer): bigint {
+    return Array.from(transfer.offsets.values()).reduce((sum, offset) => sum + offset, 0n)
+  }
+
+  private sendProgressAck(
+    transfer: IncomingTransfer,
+    channel: RTCDataChannel,
+    force = false,
+  ): void {
+    const bytesReceived = this.receivedByteCount(transfer)
+    const now = performance.now()
+    if (
+      !force &&
+      bytesReceived - transfer.lastProgressAckBytes < BigInt(PROGRESS_ACK_INTERVAL_BYTES) &&
+      now - transfer.lastProgressAckAt < PROGRESS_ACK_INTERVAL_MS
+    ) return
+    this.sendControl(channel, {
+      type: 'FILE_BATCH_PROGRESS',
+      transferId: transfer.transferId,
+      bytesReceived: bytesReceived.toString(),
+    })
+    transfer.lastProgressAckBytes = bytesReceived
+    transfer.lastProgressAckAt = now
+  }
+
+  private resetProgressRate(transferId: string, bytes: number): void {
+    this.progressRates.set(transferId, {
+      bytes,
+      timestamp: performance.now(),
+      smoothedRate: 0,
+    })
+  }
+
+  private updateTransferProgress(transferId: string, bytes: number): void {
+    const view = this.views.get(transferId)
+    if (!view) return
+    const now = performance.now()
+    const previous = this.progressRates.get(transferId)
+    let smoothedRate = 0
+    if (previous && bytes >= previous.bytes) {
+      const elapsed = (now - previous.timestamp) / 1000
+      if (elapsed > 0) {
+        const instantaneousRate = (bytes - previous.bytes) / elapsed
+        const smoothing = 1 - Math.exp(-elapsed / 0.75)
+        smoothedRate = previous.smoothedRate +
+          (instantaneousRate - previous.smoothedRate) * smoothing
+      } else {
+        smoothedRate = previous.smoothedRate
+      }
+    }
+    this.progressRates.set(transferId, {
+      bytes,
+      timestamp: now,
+      smoothedRate,
+    })
+    this.update({
+      ...view,
+      bytesTransferred: Math.min(view.totalBytes, bytes),
+      speedBytesPerSecond: smoothedRate,
+    })
   }
 
   private async removeIncomingResume(transferId: string): Promise<void> {
@@ -675,6 +770,7 @@ export class FileTransferManager {
   decline(transferId: string): void {
     const transfer = this.incoming.get(transferId)
     if (!transfer) return
+    this.progressRates.delete(transferId)
     if (transfer.channel?.readyState === 'open') {
       try {
         this.sendControl(transfer.channel, { type: 'FILE_BATCH_DECLINE', transferId })
@@ -695,6 +791,7 @@ export class FileTransferManager {
     const incoming = this.incoming.get(transferId)
     const outgoing = this.outgoing.get(transferId)
     const channel = incoming?.channel ?? outgoing?.channel
+    this.progressRates.delete(transferId)
 
     if (outgoing) {
       outgoing.cancelled = true
@@ -755,7 +852,10 @@ export class FileTransferManager {
     if (!frame || !frame.valid) throw new Error('A received file chunk failed its checksum.')
 
     const transfer = Array.from(this.incoming.values())
-      .find((candidate) => candidate.peerId === peerId && candidate.sink)
+      .find((candidate) =>
+        candidate.peerId === peerId &&
+        candidate.channel === channel &&
+        candidate.sink)
     if (!transfer?.sink) throw new Error('Received file data before accepting a transfer.')
     const file = transfer.files[frame.fileIndex]
     if (!file) throw new Error('Received a chunk for an unknown file.')
@@ -773,16 +873,11 @@ export class FileTransferManager {
       }
       await transfer.sink.write(file, frame.payload, frame.byteOffset)
       transfer.offsets.set(file.index, expectedOffset + BigInt(frame.payloadLength))
-      const current = this.views.get(transfer.transferId)
-      if (current) {
-        this.update({
-          ...current,
-          bytesTransferred: Math.min(
-            current.totalBytes,
-            current.bytesTransferred + frame.payloadLength,
-          ),
-        })
-      }
+      this.updateTransferProgress(
+        transfer.transferId,
+        Number(this.receivedByteCount(transfer)),
+      )
+      this.sendProgressAck(transfer, channel)
     } else if (frame.frameType === FrameType.FileEOF) {
       if (frame.fileIndex !== transfer.nextFileIndex) {
         throw new Error('Received files out of order.')
@@ -793,10 +888,12 @@ export class FileTransferManager {
       }
       await transfer.sink.finishFile(file)
       transfer.nextFileIndex += 1
+      this.sendProgressAck(transfer, channel, true)
     } else if (frame.frameType === FrameType.BatchComplete) {
       if (transfer.nextFileIndex !== transfer.files.length) {
         throw new Error('Transfer ended before every file was complete.')
       }
+      this.sendProgressAck(transfer, channel, true)
       let downloads: TransferDownload[] | null
       try {
         downloads = await transfer.sink.finishBatch()
@@ -813,9 +910,13 @@ export class FileTransferManager {
         this.update({
           ...current,
           status: 'complete',
+          bytesTransferred: current.totalBytes,
+          speedBytesPerSecond: 0,
+          message: undefined,
           ...(downloads ? { downloads } : {}),
         })
       }
+      this.progressRates.delete(transfer.transferId)
       const cleanupErrors: string[] = []
       try {
         await deleteIncomingResume(transfer.transferId)
@@ -946,6 +1047,8 @@ export class FileTransferManager {
         saveToFolder: false,
         nextFileIndex: 0,
         offsets: new Map(safeFiles.map((file) => [file.index, 0n])),
+        lastProgressAckBytes: 0n,
+        lastProgressAckAt: performance.now(),
       })
       this.update(view)
       this.onIncomingOffer(view)
@@ -958,8 +1061,27 @@ export class FileTransferManager {
       void this.sendFiles(message.transferId, transfer, offsets)
       return
     }
+    if (message.type === 'FILE_BATCH_PROGRESS') {
+      const transfer = this.outgoing.get(message.transferId)
+      const view = this.views.get(message.transferId)
+      if (!transfer || transfer.peerId !== peerId || view?.direction !== 'sending') return
+      if (
+        typeof message.bytesReceived !== 'string' ||
+        !/^\d+$/.test(message.bytesReceived)
+      ) {
+        throw new Error('The receiver sent invalid progress data.')
+      }
+      const bytesReceived = BigInt(message.bytesReceived)
+      if (bytesReceived < BigInt(view.bytesTransferred)) return
+      if (bytesReceived > BigInt(view.totalBytes)) {
+        throw new Error('The receiver sent an invalid progress total.')
+      }
+      this.updateTransferProgress(message.transferId, Number(bytesReceived))
+      return
+    }
     if (message.type === 'FILE_BATCH_DECLINE') {
       this.outgoing.delete(message.transferId)
+      this.progressRates.delete(message.transferId)
       void deleteOutgoingResume(message.transferId).catch((error: unknown) => {
         this.onError(error instanceof Error ? error.message : 'Could not clear the paused send state.')
       })
@@ -972,10 +1094,20 @@ export class FileTransferManager {
     }
     if (message.type === 'FILE_BATCH_COMPLETE') {
       this.outgoing.delete(message.transferId)
+      this.progressRates.delete(message.transferId)
       void deleteOutgoingResume(message.transferId).catch((error: unknown) => {
         this.onError(error instanceof Error ? error.message : 'Could not clear completed transfer state.')
       })
-      this.setStatus(message.transferId, 'complete')
+      const view = this.views.get(message.transferId)
+      if (view) {
+        this.update({
+          ...view,
+          status: 'complete',
+          bytesTransferred: view.totalBytes,
+          speedBytesPerSecond: 0,
+          message: undefined,
+        })
+      }
       return
     }
     if (message.type === 'TRANSFER_CANCEL') {
@@ -994,6 +1126,7 @@ export class FileTransferManager {
       }
       this.incoming.delete(message.transferId)
       this.outgoing.delete(message.transferId)
+      this.progressRates.delete(message.transferId)
       this.setStatus(message.transferId, 'cancelled')
     }
   }
@@ -1011,11 +1144,13 @@ export class FileTransferManager {
     if (!view) return
     try {
       this.sendControl(channel, { type: 'FILE_BATCH_START', transferId })
-      let bytesSent = Number(resumeOffsets.reduce((sum, offset) => sum + offset, 0n))
+      const bytesSent = Number(resumeOffsets.reduce((sum, offset) => sum + offset, 0n))
+      this.resetProgressRate(transferId, bytesSent)
       this.update({
         ...view,
         status: 'transferring',
         bytesTransferred: bytesSent,
+        speedBytesPerSecond: 0,
         message: undefined,
       })
 
@@ -1036,12 +1171,6 @@ export class FileTransferManager {
           )
           channel.send(frame)
           offset += payload.byteLength
-          bytesSent += payload.byteLength
-          this.update({
-            ...(this.views.get(transferId) ?? view),
-            status: 'transferring',
-            bytesTransferred: bytesSent,
-          })
         }
         channel.send(encodeBinaryFrame(FrameType.FileEOF, index, BigInt(offset), new ArrayBuffer(0)))
       }
@@ -1050,10 +1179,20 @@ export class FileTransferManager {
       if (generation !== transfer.generation) return
       if (transfer.cancelled) return
       if (channel.readyState !== 'open') {
-        this.setStatus(transferId, 'paused', 'Connection lost. Reconnect to resume sending.')
+        const current = this.views.get(transferId)
+        if (current) {
+          this.update({
+            ...current,
+            status: 'paused',
+            speedBytesPerSecond: 0,
+            message: 'Connection lost. Reconnect to resume sending.',
+          })
+          this.resetProgressRate(transferId, current.bytesTransferred)
+        }
         return
       }
       this.outgoing.delete(transferId)
+      this.progressRates.delete(transferId)
       try {
         this.sendControl(channel, { type: 'TRANSFER_CANCEL', transferId })
       } catch {
@@ -1144,12 +1283,15 @@ export class FileTransferManager {
         if (supportsPersistentStorage()) transfer.sink = undefined
         const view = this.views.get(transfer.transferId)
         if (view) {
+          const bytesTransferred = Number(offsets.reduce((sum, offset) => sum + offset, 0n))
           this.update({
             ...view,
             status: 'paused',
-            bytesTransferred: Number(offsets.reduce((sum, offset) => sum + offset, 0n)),
+            bytesTransferred,
+            speedBytesPerSecond: 0,
             message: `All data arrived, but saving failed: ${message}`,
           })
+          this.resetProgressRate(transfer.transferId, bytesTransferred)
         }
         this.onError(message)
         return
@@ -1163,15 +1305,18 @@ export class FileTransferManager {
         }
         const view = this.views.get(transfer.transferId)
         if (view) {
+          const bytesTransferred = Number(
+            Array.from(transfer.offsets.values()).reduce((sum, offset) => sum + offset, 0n),
+          )
           this.update({
             ...view,
             peerId: '',
             status: 'paused',
-            bytesTransferred: Number(
-              Array.from(transfer.offsets.values()).reduce((sum, offset) => sum + offset, 0n),
-            ),
+            bytesTransferred,
+            speedBytesPerSecond: 0,
             message: 'Connection lost. Progress is saved; reconnect to resume.',
           })
+          this.resetProgressRate(transfer.transferId, bytesTransferred)
         }
         return
       }
@@ -1186,6 +1331,7 @@ export class FileTransferManager {
         await this.removeIncomingResume(transfer.transferId)
       }
       this.incoming.delete(transfer.transferId)
+      this.progressRates.delete(transfer.transferId)
       try {
         this.sendControl(channel, {
           type: 'TRANSFER_CANCEL',

@@ -47,6 +47,10 @@ The client connects to the signaling server as soon as the page loads and reconn
 
 The client sends a small keepalive every five minutes while connected, keeping the service active while someone has the app open. This uses Render instance hours; leaving it connected continuously can use most of the free 750-hour monthly allowance. When no clients are connected, the free service can sleep after 15 minutes.
 
+## Configure the visitor counter
+
+The footer counts unique browsers, not page loads. On the signaling server, configure `UPSTASH_REDIS_REST_URL` and `UPSTASH_REDIS_REST_TOKEN` from your Upstash Redis database, plus `VISITOR_COUNTER_ORIGINS` as a comma-separated list of exact frontend origins (for example, `https://your-project.vercel.app,https://your-custom-domain.com`). Keep the Upstash token on the server only; do not add it to Vercel client-side environment variables. The server stores hashes of random browser IDs in a Redis set, so clearing browser storage or using another browser can count as another visitor.
+
 ## Deploy the frontend to Vercel
 
 Keep the Vercel project root at the repository root. The root `vercel.json` builds the shared workspace and client, then publishes `client/dist`. Set `VITE_SIGNALING_URL` in the Vercel project environment to the hosted signaling server's WebSocket URL before deploying.

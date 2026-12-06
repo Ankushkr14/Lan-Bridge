@@ -13,6 +13,8 @@ import './App.css'
 
 const DEVICE_ID_STORAGE_KEY = 'lan-bridge-device-id'
 const ROOM_CODE_STORAGE_KEY = 'lan-bridge-room-code'
+const VISITOR_ID_STORAGE_KEY = 'lan-bridge-visitor-id'
+const VISITOR_ID_PATTERN = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i
 
 function getSignalingUrl(): string {
   const configuredUrl = import.meta.env.VITE_SIGNALING_URL?.trim()
@@ -20,6 +22,15 @@ function getSignalingUrl(): string {
 
   const protocol = window.location.protocol === 'https:' ? 'wss' : 'ws'
   return `${protocol}://${window.location.hostname}:3001`
+}
+
+function getVisitorApiUrl(): string {
+  const url = new URL(getSignalingUrl())
+  url.protocol = url.protocol === 'wss:' ? 'https:' : 'http:'
+  url.pathname = '/api/visitors'
+  url.search = ''
+  url.hash = ''
+  return url.toString()
 }
 
 function getConnectionLabel(status: SignalingStatus): string {
@@ -37,6 +48,15 @@ function getDeviceId(): string {
   return deviceId
 }
 
+function getVisitorId(): string {
+  const savedId = window.localStorage.getItem(VISITOR_ID_STORAGE_KEY)
+  if (savedId && VISITOR_ID_PATTERN.test(savedId)) return savedId
+
+  const visitorId = createRandomId()
+  window.localStorage.setItem(VISITOR_ID_STORAGE_KEY, visitorId)
+  return visitorId
+}
+
 function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`
   const units = ['KB', 'MB', 'GB', 'TB']
@@ -49,6 +69,10 @@ function formatBytes(bytes: number): string {
   return `${value.toFixed(value >= 10 ? 0 : 1)} ${units[unit]}`
 }
 
+function formatSpeed(bytesPerSecond: number): string {
+  return `${formatBytes(bytesPerSecond)}/s`
+}
+
 function App() {
   const [status, setStatus] = useState<SignalingStatus>('connecting')
   const [peers, setPeers] = useState<PeerSummary[]>([])
@@ -56,6 +80,8 @@ function App() {
   const [peerRoutes, setPeerRoutes] = useState<Record<string, string>>({})
   const [remoteStreams, setRemoteStreams] = useState<Record<string, MediaStream>>({})
   const [transfers, setTransfers] = useState<TransferView[]>([])
+  const [visitorCount, setVisitorCount] = useState<number | null>(null)
+  const [visitorCountUnavailable, setVisitorCountUnavailable] = useState(false)
   const [roomCode, setRoomCode] = useState(
     () => window.localStorage.getItem(ROOM_CODE_STORAGE_KEY) ?? '',
   )
@@ -264,6 +290,33 @@ function App() {
   }, [client, transferManager])
 
   useEffect(() => {
+    const controller = new AbortController()
+    void (async () => {
+      try {
+        const response = await fetch(getVisitorApiUrl(), {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ visitorId: getVisitorId() }),
+          signal: controller.signal,
+        })
+        if (!response.ok) throw new Error('Visitor counter request failed.')
+        const result = await response.json() as { uniqueVisitors?: unknown }
+        if (
+          typeof result.uniqueVisitors !== 'number' ||
+          !Number.isSafeInteger(result.uniqueVisitors) ||
+          result.uniqueVisitors < 0
+        ) {
+          throw new Error('Visitor counter returned an invalid total.')
+        }
+        setVisitorCount(result.uniqueVisitors)
+      } catch {
+        if (!controller.signal.aborted) setVisitorCountUnavailable(true)
+      }
+    })()
+    return () => controller.abort()
+  }, [])
+
+  useEffect(() => {
     const url = new URL(window.location.href)
     if (!url.searchParams.has('code')) return
     url.searchParams.delete('code')
@@ -433,7 +486,7 @@ function App() {
     item.status === 'waiting' ||
     item.status === 'transferring' ||
     item.status === 'paused' ||
-    (item.direction === 'receiving' && item.status === 'complete' && Boolean(item.downloads?.length)))
+    item.status === 'complete')
   const selectablePeers = connectedPeers()
   const targetPeerId = getSelectedPeerId()
   const activeDevices = activePeers()
@@ -819,7 +872,7 @@ function App() {
                             : transfer.status === 'paused'
                               ? transfer.message ?? 'Paused'
                               : transfer.message ??
-                                `${formatBytes(transfer.bytesTransferred)} of ${formatBytes(transfer.totalBytes)}`}
+                                `${formatBytes(transfer.bytesTransferred)} of ${formatBytes(transfer.totalBytes)} · ${formatSpeed(transfer.speedBytesPerSecond ?? 0)}`}
                       </small>
                     </div>
                     {(transfer.status === 'transferring' || transfer.status === 'paused') && (
@@ -1012,8 +1065,15 @@ function App() {
       )}
 
       <footer className="footer">
-        <span>LAN Bridge</span>
-        <span>Direct transfers · No account required</span>
+        <span>LAN Bridge · Direct transfers · No account required</span>
+        <span>
+          Unique visitors: {visitorCount === null
+            ? visitorCountUnavailable ? 'Unavailable' : 'Loading…'
+            : visitorCount.toLocaleString()}
+        </span>
+        <span>
+          By <a href="https://github.com/Ankushkr14" target="_blank" rel="noreferrer">Ankush</a>
+        </span>
       </footer>
     </main>
   )
