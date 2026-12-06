@@ -46,6 +46,10 @@ The client connects to the signaling server as soon as the page loads and reconn
 
 The client sends a small keepalive every five minutes while connected, keeping the service active while someone has the app open. This uses Render instance hours; leaving it connected continuously can use most of the free 750-hour monthly allowance. When no clients are connected, the free service can sleep after 15 minutes.
 
+## Deploy the frontend to Vercel
+
+Keep the Vercel project root at the repository root. The root `vercel.json` builds the shared workspace and client, then publishes `client/dist`. Set `VITE_SIGNALING_URL` in the Vercel project environment to the hosted signaling server's WebSocket URL before deploying.
+
 ## Use from a phone on the same Wi-Fi
 
 1. Connect the computer and phone to the same Wi-Fi network.
