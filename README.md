@@ -40,6 +40,12 @@ Open [http://localhost:5173](http://localhost:5173). The client runs on port `51
 
 To check the signaling server, open `http://localhost:3001/health`. A healthy server responds with `{"status":"ok"}`.
 
+## Use a hosted signaling server
+
+The client connects to the signaling server as soon as the page loads and reconnects if the connection drops. For a hosted backend such as Render, set the frontend build environment variable `VITE_SIGNALING_URL` to its WebSocket URL, for example `wss://your-service.onrender.com`. If it is unset, the client uses the local same-host port `3001` URL.
+
+The client sends a small keepalive every five minutes while connected, keeping the service active while someone has the app open. This uses Render instance hours; leaving it connected continuously can use most of the free 750-hour monthly allowance. When no clients are connected, the free service can sleep after 15 minutes.
+
 ## Use from a phone on the same Wi-Fi
 
 1. Connect the computer and phone to the same Wi-Fi network.

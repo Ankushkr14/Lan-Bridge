@@ -120,6 +120,8 @@ webSocketServer.on("connection", (socket, request) => {
     }
 
     switch (message.type) {
+      case "KEEPALIVE":
+        break;
       case "HELLO":
         lobby.hello(
           peer,

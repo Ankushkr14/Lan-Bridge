@@ -5,6 +5,7 @@ export interface PeerSummary {
 
 export type SignalMessage =
   | { type: "HELLO"; deviceId: string; deviceName: string }
+  | { type: "KEEPALIVE" }
   | { type: "WELCOME"; peerId: string; lobbyPeers: PeerSummary[] }
   | { type: "LOBBY_UPDATE"; peers: PeerSummary[] }
   | { type: "CREATE_ROOM" }

@@ -116,6 +116,23 @@ textarea:focus-visible {
   box-shadow: 0 0 12px rgba(115, 229, 179, 0.7);
 }
 
+.connection-connecting .connection-dot {
+  animation: connection-pulse 1.4s ease-in-out infinite;
+}
+
+@keyframes connection-pulse {
+  50% {
+    opacity: 0.45;
+    transform: scale(0.75);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .connection-connecting .connection-dot {
+    animation: none;
+  }
+}
+
 .device-label {
   color: var(--muted);
   font-size: 12px;

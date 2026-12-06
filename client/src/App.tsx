@@ -9,6 +9,20 @@ import './App.css'
 
 const DEVICE_ID_STORAGE_KEY = 'lan-bridge-device-id'
 
+function getSignalingUrl(): string {
+  const configuredUrl = import.meta.env.VITE_SIGNALING_URL?.trim()
+  if (configuredUrl) return configuredUrl
+
+  const protocol = window.location.protocol === 'https:' ? 'wss' : 'ws'
+  return `${protocol}://${window.location.hostname}:3001`
+}
+
+function getConnectionLabel(status: SignalingStatus): string {
+  if (status === 'connected') return 'Ready to connect'
+  if (status === 'disconnected') return 'Reconnecting…'
+  return import.meta.env.VITE_SIGNALING_URL?.trim() ? 'Waking server…' : 'Connecting…'
+}
+
 function getDeviceId(): string {
   const savedId = window.localStorage.getItem(DEVICE_ID_STORAGE_KEY)
   if (savedId) return savedId
@@ -127,7 +141,7 @@ function App() {
 
   const client = useMemo(
     () => new SignalingClient(
-      `${window.location.protocol === 'https:' ? 'wss' : 'ws'}://${window.location.hostname}:3001`,
+      getSignalingUrl(),
       deviceName,
       deviceId,
       (nextStatus) => {
@@ -399,7 +413,7 @@ function App() {
         <div className="topbar-right">
           <span className={`connection-pill connection-${status}`}>
             <span className="connection-dot" />
-            {status === 'connected' ? 'Ready to connect' : status}
+            {getConnectionLabel(status)}
           </span>
           <span className="device-label">{deviceName}</span>
         </div>
