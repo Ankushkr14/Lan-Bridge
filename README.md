@@ -50,6 +50,8 @@ The client sends a small keepalive every five minutes while connected, keeping t
 
 Keep the Vercel project root at the repository root. The root `vercel.json` builds the shared workspace and client, then publishes `client/dist`. Set `VITE_SIGNALING_URL` in the Vercel project environment to the hosted signaling server's WebSocket URL before deploying.
 
+The client includes Vercel Web Analytics and Speed Insights. After deploying, visit the production site and check the corresponding sections in the Vercel project dashboard for incoming data.
+
 ## Use from a phone on the same Wi-Fi
 
 1. Connect the computer and phone to the same Wi-Fi network.
