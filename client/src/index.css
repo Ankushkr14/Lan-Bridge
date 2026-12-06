@@ -5,8 +5,8 @@
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
   font-weight: 400;
-  color: #172033;
-  background: #f5f7fb;
+  color: var(--text, #172033);
+  background: var(--page, #f5f7fb);
 }
 
 html {

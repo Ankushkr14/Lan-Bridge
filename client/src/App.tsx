@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { QRCodeSVG } from 'qrcode.react'
 import type { PeerSummary, SignalMessage } from '@lan-bridge/shared'
 import {
@@ -9,13 +9,16 @@ import {
 import { PeerConnectionManager, type PeerConnectionStatus } from './webrtc/PeerConnectionManager'
 import { SignalingClient, type SignalingStatus } from './webrtc/SignalingClient'
 import { createRandomId } from './utils/randomId'
-import { Brand } from './Brand'
+import { Brand, BrandMark } from './Brand'
 import HomePage from './HomePage'
+import ThemeToggle, { type Theme } from './ThemeToggle'
 import './App.css'
 
 const DEVICE_ID_STORAGE_KEY = 'lan-bridge-device-id'
 const ROOM_CODE_STORAGE_KEY = 'lan-bridge-room-code'
 const VISITOR_ID_STORAGE_KEY = 'lan-bridge-visitor-id'
+const HAS_VISITED_SITE_STORAGE_KEY = 'lan-bridge-has-visited'
+const THEME_STORAGE_KEY = 'lan-bridge-theme'
 const VISITOR_ID_PATTERN = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i
 type VisitorCountStatus = 'loading' | 'ready' | 'setup' | 'unavailable'
 
@@ -92,9 +95,30 @@ function useVisitorCount(): VisitorCount {
   return { count, status }
 }
 
-function isWorkspaceRoute(): boolean {
-  return window.location.hash === '#app' ||
+function isWorkspaceRoute(isInitialLoad = false): boolean {
+  if (window.location.hash === '#home') return false
+  if (
+    window.location.hash === '#app' ||
     Boolean(new URLSearchParams(window.location.search).get('code'))
+  ) {
+    return true
+  }
+
+  const hasVisitedSite =
+    window.localStorage.getItem(HAS_VISITED_SITE_STORAGE_KEY) === 'true' ||
+    window.localStorage.getItem(DEVICE_ID_STORAGE_KEY) !== null ||
+    window.localStorage.getItem(VISITOR_ID_STORAGE_KEY) !== null
+  const historyRoute = window.history.state?.lanBridgeRoute
+  if (historyRoute === 'home') return isInitialLoad && hasVisitedSite
+  if (historyRoute === 'app') return true
+
+  return hasVisitedSite
+}
+
+function getInitialTheme(): Theme {
+  const savedTheme = window.localStorage.getItem(THEME_STORAGE_KEY)
+  if (savedTheme === 'light' || savedTheme === 'dark') return savedTheme
+  return window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'
 }
 
 function getConnectionLabel(status: SignalingStatus): string {
@@ -131,10 +155,18 @@ function formatSpeed(bytesPerSecond: number): string {
 interface WorkspaceProps {
   visitorCount: number | null
   visitorCountStatus: VisitorCountStatus
+  theme: Theme
+  onToggleTheme: () => void
   onHome: () => void
 }
 
-function Workspace({ visitorCount, visitorCountStatus, onHome }: WorkspaceProps) {
+function Workspace({
+  visitorCount,
+  visitorCountStatus,
+  theme,
+  onToggleTheme,
+  onHome,
+}: WorkspaceProps) {
   const [status, setStatus] = useState<SignalingStatus>('connecting')
   const [peers, setPeers] = useState<PeerSummary[]>([])
   const [peerStatuses, setPeerStatuses] = useState<Record<string, PeerConnectionStatus>>({})
@@ -534,6 +566,7 @@ function Workspace({ visitorCount, visitorCountStatus, onHome }: WorkspaceProps)
             </svg>
             Home
           </button>
+          <ThemeToggle theme={theme} onToggle={onToggleTheme} />
           <span className={`connection-pill connection-${status}`}>
             <span className="connection-dot" />
             {getConnectionLabel(status)}
@@ -1132,42 +1165,111 @@ function Workspace({ visitorCount, visitorCountStatus, onHome }: WorkspaceProps)
 }
 
 function App() {
-  const [showWorkspace, setShowWorkspace] = useState(isWorkspaceRoute)
+  const [showWorkspace, setShowWorkspace] = useState(() => isWorkspaceRoute(true))
+  const [theme, setTheme] = useState<Theme>(getInitialTheme)
+  const [isSwitchingPage, setIsSwitchingPage] = useState(false)
+  const [switchingToWorkspace, setSwitchingToWorkspace] = useState(true)
+  const routeRef = useRef(showWorkspace)
+  const transitionTimerRef = useRef<number | null>(null)
   const { count: visitorCount, status: visitorCountStatus } = useVisitorCount()
 
+  useLayoutEffect(() => {
+    document.documentElement.dataset.theme = theme
+    window.localStorage.setItem(THEME_STORAGE_KEY, theme)
+  }, [theme])
+
   useEffect(() => {
-    const syncRoute = () => setShowWorkspace(isWorkspaceRoute())
+    const route = showWorkspace ? 'app' : 'home'
+    if (window.history.state?.lanBridgeRoute !== route) {
+      window.history.replaceState({ lanBridgeRoute: route }, '', window.location.href)
+    }
+    window.localStorage.setItem(HAS_VISITED_SITE_STORAGE_KEY, 'true')
+  }, [])
+
+  const transitionTo = useCallback((nextRoute: boolean, url?: string) => {
+    if (transitionTimerRef.current !== null) {
+      window.clearTimeout(transitionTimerRef.current)
+    }
+    setSwitchingToWorkspace(nextRoute)
+    setIsSwitchingPage(true)
+    transitionTimerRef.current = window.setTimeout(() => {
+      if (url) {
+        window.history.pushState(
+          { lanBridgeRoute: nextRoute ? 'app' : 'home' },
+          '',
+          url,
+        )
+      }
+      routeRef.current = nextRoute
+      setShowWorkspace(nextRoute)
+      setIsSwitchingPage(false)
+      window.scrollTo(0, 0)
+      transitionTimerRef.current = null
+    }, 280)
+  }, [])
+
+  useEffect(() => {
+    const syncRoute = () => {
+      const nextRoute = isWorkspaceRoute()
+      if (nextRoute !== routeRef.current) transitionTo(nextRoute)
+    }
     window.addEventListener('hashchange', syncRoute)
     window.addEventListener('popstate', syncRoute)
     return () => {
       window.removeEventListener('hashchange', syncRoute)
       window.removeEventListener('popstate', syncRoute)
+      if (transitionTimerRef.current !== null) {
+        window.clearTimeout(transitionTimerRef.current)
+      }
     }
-  }, [])
+  }, [transitionTo])
 
   const openWorkspace = () => {
-    window.history.pushState(null, '', '#app')
-    setShowWorkspace(true)
-    window.scrollTo(0, 0)
+    transitionTo(true, '#app')
   }
   const openHome = () => {
-    window.history.pushState(null, '', '/')
-    setShowWorkspace(false)
-    window.scrollTo(0, 0)
+    transitionTo(false, '#home')
+  }
+  const toggleTheme = () => {
+    setTheme((currentTheme) => currentTheme === 'light' ? 'dark' : 'light')
   }
 
   return showWorkspace ? (
-    <Workspace
-      visitorCount={visitorCount}
-      visitorCountStatus={visitorCountStatus}
-      onHome={openHome}
-    />
+    <>
+      <Workspace
+        visitorCount={visitorCount}
+        visitorCountStatus={visitorCountStatus}
+        theme={theme}
+        onToggleTheme={toggleTheme}
+        onHome={openHome}
+      />
+      {isSwitchingPage && (
+        <div className="page-loading-screen" role="status" aria-live="polite">
+          <BrandMark />
+          <span className="page-loading-spinner" aria-hidden="true" />
+          <strong>{switchingToWorkspace ? 'Opening your workspace' : 'Loading the home page'}</strong>
+          <span>Please wait a moment.</span>
+        </div>
+      )}
+    </>
   ) : (
-    <HomePage
-      visitorCount={visitorCount}
-      visitorCountStatus={visitorCountStatus}
-      onStartSharing={openWorkspace}
-    />
+    <>
+      <HomePage
+        visitorCount={visitorCount}
+        visitorCountStatus={visitorCountStatus}
+        theme={theme}
+        onToggleTheme={toggleTheme}
+        onStartSharing={openWorkspace}
+      />
+      {isSwitchingPage && (
+        <div className="page-loading-screen" role="status" aria-live="polite">
+          <BrandMark />
+          <span className="page-loading-spinner" aria-hidden="true" />
+          <strong>{switchingToWorkspace ? 'Opening your workspace' : 'Loading the home page'}</strong>
+          <span>Please wait a moment.</span>
+        </div>
+      )}
+    </>
   )
 }
 

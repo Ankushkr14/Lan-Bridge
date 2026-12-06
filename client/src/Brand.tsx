@@ -4,7 +4,7 @@ export function BrandMark() {
 
 export function Brand() {
   return (
-    <a className="brand" href="/" aria-label="LAN Bridge home">
+    <a className="brand" href="#home" aria-label="LAN Bridge home">
       <BrandMark />
       <span className="brand-name">LAN <strong>Bridge</strong></span>
     </a>

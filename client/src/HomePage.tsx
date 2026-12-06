@@ -1,4 +1,5 @@
 import { Brand } from './Brand'
+import ThemeToggle, { type Theme } from './ThemeToggle'
 import './HomePage.css'
 
 type VisitorCountStatus = 'loading' | 'ready' | 'setup' | 'unavailable'
@@ -6,10 +7,18 @@ type VisitorCountStatus = 'loading' | 'ready' | 'setup' | 'unavailable'
 interface HomePageProps {
   visitorCount: number | null
   visitorCountStatus: VisitorCountStatus
+  theme: Theme
+  onToggleTheme: () => void
   onStartSharing: () => void
 }
 
-function HomePage({ visitorCount, visitorCountStatus, onStartSharing }: HomePageProps) {
+function HomePage({
+  visitorCount,
+  visitorCountStatus,
+  theme,
+  onToggleTheme,
+  onStartSharing,
+}: HomePageProps) {
   return (
     <main className="home-page" id="home">
       <header className="home-header">
@@ -19,9 +28,12 @@ function HomePage({ visitorCount, visitorCountStatus, onStartSharing }: HomePage
           <a href="#how-it-works">How it works</a>
           <a href="#why-lan-bridge">Why LAN Bridge</a>
         </nav>
-        <button className="home-nav-cta" type="button" onClick={onStartSharing}>
-          Start sharing <span aria-hidden="true">→</span>
-        </button>
+        <div className="home-header-actions">
+          <ThemeToggle theme={theme} onToggle={onToggleTheme} />
+          <button className="home-nav-cta" type="button" onClick={onStartSharing}>
+            Start sharing <span aria-hidden="true">→</span>
+          </button>
+        </div>
       </header>
 
       <section className="home-hero" aria-labelledby="home-title">
