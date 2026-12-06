@@ -62,9 +62,9 @@ If the phone cannot open the page, allow Node.js through the computer's firewall
 
 ## Saving received files
 
-The app starts a browser download after a transfer completes. If the browser blocks it, use the download link shown in the transfer activity. Mobile browsers may require a tap to save a file. Browsers that support folder access can save a batch directly to a chosen folder.
+The app starts a browser download after a transfer completes. If the browser blocks it, use the download link shown in the transfer activity. Mobile browsers may require a tap to save a file. Browsers that support folder access can save a batch directly to a chosen folder. For transfers larger than 100 MiB, the receiver automatically uses folder saving when available, streaming chunks directly to disk.
 
-The individual-download path buffers up to 100 MiB per transfer. For larger transfers, use folder saving in a browser that supports it.
+The individual-download path buffers up to 100 MiB per transfer. To send from Safari and receive a larger transfer in Chrome or Edge, open LAN Bridge over HTTPS on both devices and accept the transfer on the receiving browser; it will ask you to choose a folder. The sender and receiver exchange file data directly over WebRTC; the signaling server does not relay file contents. Browsers without folder-saving support retain the 100 MiB in-memory limit.
 
 Some browser features, such as clipboard access and screen sharing, require a secure context. They may be unavailable when the app is opened over plain HTTP from a phone.
 

@@ -1,7 +1,11 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { QRCodeSVG } from 'qrcode.react'
 import type { PeerSummary, SignalMessage } from '@lan-bridge/shared'
-import { FileTransferManager, type TransferView } from './webrtc/FileTransferManager'
+import {
+  FileTransferManager,
+  MEMORY_DOWNLOAD_LIMIT,
+  type TransferView,
+} from './webrtc/FileTransferManager'
 import { PeerConnectionManager, type PeerConnectionStatus } from './webrtc/PeerConnectionManager'
 import { SignalingClient, type SignalingStatus } from './webrtc/SignalingClient'
 import { createRandomId } from './utils/randomId'
@@ -761,6 +765,10 @@ function App() {
           <div className="transfer-list">
             {visibleTransfers.map((transfer) => {
               const peer = peers.find((item) => item.peerId === transfer.peerId)
+              const supportsFolderSaving = typeof (window as Window & {
+                showDirectoryPicker?: () => Promise<FileSystemDirectoryHandle>
+              }).showDirectoryPicker === 'function'
+              const requiresFolderSaving = transfer.totalBytes > MEMORY_DOWNLOAD_LIMIT
               const progress = transfer.totalBytes === 0
                 ? 100
                 : Math.round(transfer.bytesTransferred / transfer.totalBytes * 100)
@@ -825,13 +833,13 @@ function App() {
                         type="button"
                         onClick={() => void acceptTransfer(transfer, 'download')}
                       >
-                        {transfer.files.length === 1
-                          ? 'Accept file'
-                          : `Accept all ${transfer.files.length} files`}
+                        {requiresFolderSaving && supportsFolderSaving
+                          ? 'Save to folder'
+                          : transfer.files.length === 1
+                            ? 'Accept file'
+                            : `Accept all ${transfer.files.length} files`}
                       </button>
-                      {typeof (window as Window & {
-                        showDirectoryPicker?: () => Promise<FileSystemDirectoryHandle>
-                      }).showDirectoryPicker === 'function' && (
+                      {supportsFolderSaving && !requiresFolderSaving && (
                         <button
                           className="button button-secondary"
                           type="button"

@@ -62,7 +62,7 @@ interface ReceiveSink {
 const CHUNK_LIMIT = 64 * 1024
 const HIGH_WATER_MARK = 8 * 1024 * 1024
 const LOW_WATER_MARK = 2 * 1024 * 1024
-const MEMORY_DOWNLOAD_LIMIT = 100 * 1024 * 1024
+export const MEMORY_DOWNLOAD_LIMIT = 100 * 1024 * 1024
 const CONTROL_MESSAGE_LIMIT = 48 * 1024
 const MAX_FILE_COUNT = 1000
 
@@ -193,16 +193,20 @@ export class FileTransferManager {
       showDirectoryPicker?: () => Promise<FileSystemDirectoryHandle>
     }).showDirectoryPicker
     if (mode === 'folder' && typeof showDirectoryPicker !== 'function') {
-      throw new Error('Folder saving is not supported in this browser. Choose individual downloads instead.')
+      throw new Error('Folder saving is not supported in this browser.')
     }
-    if (mode === 'download' && totalSize(transfer.files) > MEMORY_DOWNLOAD_LIMIT) {
-      throw new Error('This browser can download files up to 100 MiB per transfer. Choose folder saving in a supported browser.')
+    const needsFolderSink =
+      mode === 'folder' || totalSize(transfer.files) > MEMORY_DOWNLOAD_LIMIT
+    if (needsFolderSink && typeof showDirectoryPicker !== 'function') {
+      throw new Error(
+        'Transfers above 100 MiB need folder saving. Open LAN Bridge over HTTPS in a browser that supports saving to a folder, or send smaller batches.',
+      )
     }
 
     transfer.accepting = true
     let sink: ReceiveSink | undefined
     try {
-      sink = mode === 'folder'
+      sink = needsFolderSink
         ? await createDirectorySink()
         : createDownloadSink(transfer.files)
       transfer.sink = sink
