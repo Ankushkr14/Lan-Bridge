@@ -47,9 +47,15 @@ The client connects to the signaling server as soon as the page loads and reconn
 
 The client sends a small keepalive every five minutes while connected, keeping the service active while someone has the app open. This uses Render instance hours; leaving it connected continuously can use most of the free 750-hour monthly allowance. When no clients are connected, the free service can sleep after 15 minutes.
 
-## Configure the visitor counter
+## Show visitor statistics
 
-The footer counts unique browsers, not page loads. On the signaling server, configure `UPSTASH_REDIS_REST_URL` and `UPSTASH_REDIS_REST_TOKEN` from your Upstash Redis database, plus `VISITOR_COUNTER_ORIGINS` as a comma-separated list of exact frontend origins (for example, `https://your-project.vercel.app,https://your-custom-domain.com`). Keep the Upstash token on the server only; do not add it to Vercel client-side environment variables. The server stores hashes of random browser IDs in a Redis set, so clearing browser storage or using another browser can count as another visitor.
+The production footer reads the visitor total from [Vercel Web Analytics](https://vercel.com/docs/analytics) through the server-side `api/visitors.ts` function, which calls Vercel's [visitor-count API](https://vercel.com/docs/rest-api/web-analytics/counts-page-views). Enable Web Analytics for the Vercel project, then add these environment variables to the **Production** scope in Vercel project settings and redeploy:
+
+- `VERCEL_ACCESS_TOKEN` — a Vercel access token with permission to read the project's analytics. Keep it server-side; never expose it with a `VITE_` variable.
+- `VERCEL_ANALYTICS_PROJECT_ID` — the Vercel project ID (starts with `prj_`).
+- `VERCEL_TEAM_ID` — optional; set this when the project belongs to a team.
+
+Vercel's privacy-preserving visitor identifiers reset daily, so the total represents Vercel Analytics visitors since analytics was enabled, not lifetime-unique people. Analytics data may take time to appear after enabling it. For local `npm run dev:client`, the footer still uses the signaling server endpoint; configure `UPSTASH_REDIS_REST_URL`, `UPSTASH_REDIS_REST_TOKEN`, and `VISITOR_COUNTER_ORIGINS` on that server if you want a local visitor count.
 
 ## Deploy the frontend to Vercel
 

@@ -903,22 +903,74 @@ select option {
 }
 
 .footer {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+  align-items: center;
+  gap: 12px;
+  margin: 26px 0 12px;
+  padding: 15px 2px 18px;
+  border-top: 1px solid var(--stroke);
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.footer-credit {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  justify-self: end;
+  color: var(--muted);
+  text-decoration: none;
+  transition: color 120ms ease;
+}
+
+.footer-visitors {
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  padding: 24px 2px 22px;
-  color: #6f827e;
-  font-size: 10px;
+  gap: 7px;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
 }
 
-.footer a {
+.footer-visitors-dot {
+  width: 6px;
+  height: 6px;
+  flex: 0 0 auto;
+  border-radius: 50%;
+  background: #687a76;
+}
+
+.footer-visitors-ready .footer-visitors-dot {
+  background: var(--mint);
+}
+
+.footer-credit strong,
+.footer-credit-arrow {
   color: var(--mint);
-  text-decoration: none;
 }
 
-.footer a:hover {
-  text-decoration: underline;
+.footer-visitors strong {
+  color: var(--text);
+  font-weight: 650;
+}
+
+.footer-credit:hover {
+  color: var(--text);
+}
+
+.footer-credit-arrow {
+  font-size: 13px;
+  transition: transform 120ms ease;
+}
+
+.footer-credit:hover .footer-credit-arrow {
+  transform: translate(2px, -2px);
+}
+
+.footer-credit:focus-visible {
+  outline: 2px solid var(--mint);
+  outline-offset: 4px;
+  border-radius: 3px;
 }
 
 .toast {
@@ -1032,9 +1084,28 @@ select option {
   }
 
   .footer {
-    flex-direction: column;
-    align-items: center;
-    padding-bottom: 18px;
+    grid-template-columns: 1fr 1fr;
+    grid-template-areas:
+      "note credit"
+      "visitors visitors";
+    gap: 12px 8px;
+  }
+
+  .footer-visitors {
+    grid-area: visitors;
+    justify-self: center;
+  }
+
+  .footer-note {
+    grid-area: note;
+    max-width: 180px;
+    line-height: 1.4;
+  }
+
+  .footer-credit {
+    grid-area: credit;
+    gap: 6px;
+    justify-self: end;
   }
 }
 

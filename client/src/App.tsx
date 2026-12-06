@@ -25,12 +25,25 @@ function getSignalingUrl(): string {
 }
 
 function getVisitorApiUrl(): string {
+  if (!import.meta.env.DEV) {
+    return new URL('/api/visitors', window.location.origin).toString()
+  }
+
   const url = new URL(getSignalingUrl())
   url.protocol = url.protocol === 'wss:' ? 'https:' : 'http:'
   url.pathname = '/api/visitors'
   url.search = ''
   url.hash = ''
   return url.toString()
+}
+
+function getVisitorId(): string {
+  const savedId = window.localStorage.getItem(VISITOR_ID_STORAGE_KEY)
+  if (savedId && VISITOR_ID_PATTERN.test(savedId)) return savedId
+
+  const visitorId = createRandomId()
+  window.localStorage.setItem(VISITOR_ID_STORAGE_KEY, visitorId)
+  return visitorId
 }
 
 function getConnectionLabel(status: SignalingStatus): string {
@@ -46,15 +59,6 @@ function getDeviceId(): string {
   const deviceId = createRandomId()
   window.localStorage.setItem(DEVICE_ID_STORAGE_KEY, deviceId)
   return deviceId
-}
-
-function getVisitorId(): string {
-  const savedId = window.localStorage.getItem(VISITOR_ID_STORAGE_KEY)
-  if (savedId && VISITOR_ID_PATTERN.test(savedId)) return savedId
-
-  const visitorId = createRandomId()
-  window.localStorage.setItem(VISITOR_ID_STORAGE_KEY, visitorId)
-  return visitorId
 }
 
 function formatBytes(bytes: number): string {
@@ -81,7 +85,9 @@ function App() {
   const [remoteStreams, setRemoteStreams] = useState<Record<string, MediaStream>>({})
   const [transfers, setTransfers] = useState<TransferView[]>([])
   const [visitorCount, setVisitorCount] = useState<number | null>(null)
-  const [visitorCountUnavailable, setVisitorCountUnavailable] = useState(false)
+  const [visitorCountStatus, setVisitorCountStatus] = useState<
+    'loading' | 'ready' | 'setup' | 'unavailable'
+  >('loading')
   const [roomCode, setRoomCode] = useState(
     () => window.localStorage.getItem(ROOM_CODE_STORAGE_KEY) ?? '',
   )
@@ -292,25 +298,38 @@ function App() {
   useEffect(() => {
     const controller = new AbortController()
     void (async () => {
+      const localCounter = import.meta.env.DEV
       try {
         const response = await fetch(getVisitorApiUrl(), {
-          method: 'POST',
-          headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ visitorId: getVisitorId() }),
+          method: localCounter ? 'POST' : 'GET',
+          ...(localCounter
+            ? {
+              headers: { 'content-type': 'application/json' },
+              body: JSON.stringify({ visitorId: getVisitorId() }),
+            }
+            : {}),
           signal: controller.signal,
         })
-        if (!response.ok) throw new Error('Visitor counter request failed.')
-        const result = await response.json() as { uniqueVisitors?: unknown }
+        const result = await response.json() as {
+          error?: unknown
+          uniqueVisitors?: unknown
+        }
+        if (result.error === 'not_configured') {
+          setVisitorCountStatus('setup')
+          return
+        }
+        if (!response.ok) throw new Error('Visitor count request failed.')
         if (
           typeof result.uniqueVisitors !== 'number' ||
           !Number.isSafeInteger(result.uniqueVisitors) ||
           result.uniqueVisitors < 0
         ) {
-          throw new Error('Visitor counter returned an invalid total.')
+          throw new Error('Visitor count returned an invalid total.')
         }
         setVisitorCount(result.uniqueVisitors)
+        setVisitorCountStatus('ready')
       } catch {
-        if (!controller.signal.aborted) setVisitorCountUnavailable(true)
+        if (!controller.signal.aborted) setVisitorCountStatus('unavailable')
       }
     })()
     return () => controller.abort()
@@ -1065,15 +1084,32 @@ function App() {
       )}
 
       <footer className="footer">
-        <span>LAN Bridge · Direct transfers · No account required</span>
-        <span>
-          Unique visitors: {visitorCount === null
-            ? visitorCountUnavailable ? 'Unavailable' : 'Loading…'
-            : visitorCount.toLocaleString()}
-        </span>
-        <span>
-          By <a href="https://github.com/Ankushkr14" target="_blank" rel="noreferrer">Ankush</a>
-        </span>
+        <span className="footer-note">LAN Bridge <span aria-hidden="true">·</span> Peer-to-peer</span>
+        <div
+          className={`footer-visitors footer-visitors-${visitorCountStatus}`}
+          title={visitorCountStatus === 'setup'
+            ? 'Configure VERCEL_ACCESS_TOKEN and VERCEL_ANALYTICS_PROJECT_ID in Vercel to show visitor statistics.'
+            : 'Vercel visitor identities are privacy-preserving and reset daily.'}
+          aria-live="polite"
+        >
+          <span className="footer-visitors-dot" aria-hidden="true" />
+          <span>Visitors</span>
+          <strong>
+            {visitorCountStatus === 'ready'
+              ? visitorCount?.toLocaleString()
+              : visitorCountStatus === 'loading' ? '…' : '—'}
+          </strong>
+        </div>
+        <a
+          className="footer-credit"
+          href="https://github.com/Ankushkr14"
+          target="_blank"
+          rel="noreferrer"
+        >
+          <span>By</span>
+          <strong>Ankush</strong>
+          <span className="footer-credit-arrow" aria-hidden="true">↗</span>
+        </a>
       </footer>
     </main>
   )
