@@ -1,0 +1,14 @@
+{
+  "name": "lan-bridge",
+  "private": true,
+  "workspaces": [
+    "packages/*",
+    "server",
+    "client"
+  ],
+  "scripts": {
+    "build:shared": "npm --workspace=packages/shared run build",
+    "dev:server": "npm --workspace=server run dev",
+    "dev:client": "npm --workspace=client run dev"
+  }
+}

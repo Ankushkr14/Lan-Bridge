@@ -1,0 +1,945 @@
+import { useEffect, useMemo, useRef, useState } from 'react'
+import { QRCodeSVG } from 'qrcode.react'
+import type { PeerSummary, SignalMessage } from '@lan-bridge/shared'
+import { FileTransferManager, type TransferView } from './webrtc/FileTransferManager'
+import { PeerConnectionManager, type PeerConnectionStatus } from './webrtc/PeerConnectionManager'
+import { SignalingClient, type SignalingStatus } from './webrtc/SignalingClient'
+import { createRandomId } from './utils/randomId'
+import './App.css'
+
+const DEVICE_ID_STORAGE_KEY = 'lan-bridge-device-id'
+
+function getDeviceId(): string {
+  const savedId = window.localStorage.getItem(DEVICE_ID_STORAGE_KEY)
+  if (savedId) return savedId
+
+  const deviceId = createRandomId()
+  window.localStorage.setItem(DEVICE_ID_STORAGE_KEY, deviceId)
+  return deviceId
+}
+
+function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`
+  const units = ['KB', 'MB', 'GB', 'TB']
+  let value = bytes / 1024
+  let unit = 0
+  while (value >= 1024 && unit < units.length - 1) {
+    value /= 1024
+    unit += 1
+  }
+  return `${value.toFixed(value >= 10 ? 0 : 1)} ${units[unit]}`
+}
+
+function App() {
+  const [status, setStatus] = useState<SignalingStatus>('connecting')
+  const [peers, setPeers] = useState<PeerSummary[]>([])
+  const [peerStatuses, setPeerStatuses] = useState<Record<string, PeerConnectionStatus>>({})
+  const [peerRoutes, setPeerRoutes] = useState<Record<string, string>>({})
+  const [remoteStreams, setRemoteStreams] = useState<Record<string, MediaStream>>({})
+  const [transfers, setTransfers] = useState<TransferView[]>([])
+  const [roomCode, setRoomCode] = useState('')
+  const [joinCode, setJoinCode] = useState(
+    () => new URLSearchParams(window.location.search).get('code')?.replace(/\D/g, '').slice(0, 6) ?? '',
+  )
+  const [showRoomQr, setShowRoomQr] = useState(false)
+  const [activeView, setActiveView] = useState<'files' | 'tools'>('files')
+  const [selectedPeerId, setSelectedPeerId] = useState('')
+  const [selectedFiles, setSelectedFiles] = useState<File[]>([])
+  const [clipboardText, setClipboardText] = useState('')
+  const [incomingClipboard, setIncomingClipboard] = useState<{ peerId: string; text: string } | null>(null)
+  const [activeSharePeerId, setActiveSharePeerId] = useState('')
+  const [notice, setNotice] = useState('')
+  const roomPeersRef = useRef(new Map<string, PeerSummary>())
+  const autoDownloadedTransfersRef = useRef(new Set<string>())
+  const managerRef = useRef<PeerConnectionManager | null>(null)
+  const transferManagerRef = useRef<FileTransferManager | null>(null)
+  const localStreamsRef = useRef(new Map<string, MediaStream>())
+  const stoppingSharesRef = useRef(new Set<string>())
+  const fileInputRef = useRef<HTMLInputElement>(null)
+  const folderInputRef = useRef<HTMLInputElement>(null)
+  const noticeTimerRef = useRef<number | null>(null)
+
+  if (!transferManagerRef.current) {
+    transferManagerRef.current = new FileTransferManager(
+      (transfer) => {
+        setTransfers((current) => {
+          const index = current.findIndex((item) => item.transferId === transfer.transferId)
+          if (index < 0) return [transfer, ...current]
+          const next = [...current]
+          next[index] = transfer
+          return next
+        })
+        if (transfer.direction === 'sending' && transfer.status === 'complete') {
+          showNotice('Files sent successfully.')
+        }
+        if (
+          transfer.direction === 'receiving' &&
+          transfer.status === 'complete' &&
+          transfer.downloads?.length &&
+          !autoDownloadedTransfersRef.current.has(transfer.transferId)
+        ) {
+          autoDownloadedTransfersRef.current.add(transfer.transferId)
+          let automaticDownloadError = ''
+          for (const download of transfer.downloads) {
+            const link = document.createElement('a')
+            link.href = download.url
+            link.download = download.name
+            link.style.display = 'none'
+            try {
+              document.body.append(link)
+              link.click()
+            } catch (error) {
+              automaticDownloadError = error instanceof Error ? error.message : 'browser error'
+            } finally {
+              link.remove()
+            }
+            transferManagerRef.current?.releaseDownload(download.url)
+          }
+          showNotice(automaticDownloadError
+            ? `Automatic download failed: ${automaticDownloadError}. Use the button below.`
+            : 'Transfer complete. If the download did not start, use the button below.')
+        }
+      },
+      (transfer) => {
+        const peer = peers.find((item) => item.peerId === transfer.peerId)
+        showNotice(`${peer?.deviceName ?? 'A nearby device'} wants to send ${transfer.files.length} file${transfer.files.length === 1 ? '' : 's'}.`)
+      },
+      (remotePeerId, text) => setIncomingClipboard({ peerId: remotePeerId, text }),
+      (message) => showNotice(message),
+    )
+  }
+
+  const transferManager = transferManagerRef.current
+  const deviceName = useMemo(() => {
+    const platform = navigator.userAgent.includes('Android')
+      ? 'Android'
+      : navigator.userAgent.includes('iPhone')
+        ? 'iPhone'
+        : navigator.platform || 'Desktop'
+    const browser = navigator.userAgent.includes('Chrome')
+      ? 'Chrome'
+      : navigator.userAgent.includes('Firefox')
+        ? 'Firefox'
+        : 'Browser'
+    return `${platform} • ${browser}`
+  }, [])
+  const deviceId = useMemo(() => getDeviceId(), [])
+
+  const client = useMemo(
+    () => new SignalingClient(
+      `${window.location.protocol === 'https:' ? 'wss' : 'ws'}://${window.location.hostname}:3001`,
+      deviceName,
+      deviceId,
+      (nextStatus) => {
+        setStatus(nextStatus)
+        if (nextStatus === 'disconnected') setRoomCode('')
+      },
+      (lobbyPeers) => {
+        const peersById = new Map(lobbyPeers.map((peer) => [peer.peerId, peer]))
+        for (const peer of roomPeersRef.current.values()) {
+          peersById.set(peer.peerId, peer)
+        }
+        setPeers(Array.from(peersById.values()))
+      },
+      (id) => {
+        managerRef.current?.dispose()
+        managerRef.current = new PeerConnectionManager(
+          id,
+          (message) => client.sendSignal(message),
+          (remotePeerId, connectionStatus) => {
+            setPeerStatuses((current) => ({ ...current, [remotePeerId]: connectionStatus }))
+          },
+          (remotePeerId, route) => {
+            setPeerRoutes((current) => ({ ...current, [remotePeerId]: route }))
+          },
+          (remotePeerId, channel) => transferManager.attachChannel(remotePeerId, channel),
+          (remotePeerId, stream) => {
+            setRemoteStreams((current) => {
+              const next = { ...current }
+              if (stream) next[remotePeerId] = stream
+              else delete next[remotePeerId]
+              return next
+            })
+          },
+        )
+      },
+      setRoomCode,
+      (message: SignalMessage) => {
+        if (message.type === 'PEER_JOINED_ROOM') {
+          roomPeersRef.current.set(message.peer.peerId, message.peer)
+          setPeers((current) => current.some((peer) => peer.peerId === message.peer.peerId)
+            ? current
+            : [...current, message.peer])
+          connectToPeer(message.peer.peerId)
+        } else if (message.type === 'PEER_LEFT') {
+          roomPeersRef.current.delete(message.peerId)
+          setPeers((current) => current.filter((peer) => peer.peerId !== message.peerId))
+          managerRef.current?.close(message.peerId)
+          setPeerStatuses((current) => {
+            const next = { ...current }
+            delete next[message.peerId]
+            return next
+          })
+          setPeerRoutes((current) => {
+            const next = { ...current }
+            delete next[message.peerId]
+            return next
+          })
+          setRemoteStreams((current) => {
+            const next = { ...current }
+            delete next[message.peerId]
+            return next
+          })
+        } else if (message.type === 'ROOM_ERROR') {
+          showNotice(message.message)
+        } else if (message.type === 'ROOM_JOINED') {
+          setRoomCode(message.roomCode)
+          setJoinCode('')
+        } else if (message.type === 'ROOM_EXPIRED') {
+          setRoomCode('')
+          showNotice(message.message)
+        } else if (
+          message.type === 'SDP_OFFER' ||
+          message.type === 'SDP_ANSWER' ||
+          message.type === 'ICE_CANDIDATE'
+        ) {
+          void managerRef.current?.handleSignal(message).catch((error: unknown) => {
+            showNotice(error instanceof Error ? error.message : 'WebRTC negotiation failed.')
+          })
+        }
+      },
+    ),
+    [deviceId, deviceName, transferManager],
+  )
+
+  useEffect(() => {
+    client.connect()
+    return () => {
+      client.disconnect()
+      managerRef.current?.dispose()
+    }
+  }, [client])
+
+  useEffect(() => {
+    const url = new URL(window.location.href)
+    if (!url.searchParams.has('code')) return
+    url.searchParams.delete('code')
+    window.history.replaceState(null, '', url)
+  }, [])
+
+  useEffect(() => {
+    if (folderInputRef.current) folderInputRef.current.setAttribute('webkitdirectory', '')
+    return () => {
+      if (noticeTimerRef.current !== null) window.clearTimeout(noticeTimerRef.current)
+      for (const stream of localStreamsRef.current.values()) {
+        for (const track of stream.getTracks()) track.stop()
+      }
+    }
+  }, [])
+
+  function showNotice(message: string): void {
+    setNotice(message)
+    if (noticeTimerRef.current !== null) window.clearTimeout(noticeTimerRef.current)
+    noticeTimerRef.current = window.setTimeout(() => setNotice(''), 5000)
+  }
+
+  function connectedPeers(): PeerSummary[] {
+    return peers.filter((peer) => peerStatuses[peer.peerId] === 'connected')
+  }
+
+  function getSelectedPeerId(): string {
+    const connected = connectedPeers()
+    if (connected.some((peer) => peer.peerId === selectedPeerId)) return selectedPeerId
+    return connected.length === 1 ? connected[0].peerId : ''
+  }
+
+  function activePeers(): PeerSummary[] {
+    return peers.filter((peer) =>
+      peerStatuses[peer.peerId] === 'connected' ||
+      peerStatuses[peer.peerId] === 'connecting')
+  }
+
+  function connectToPeer(remotePeerId: string): void {
+    void managerRef.current?.connect(remotePeerId).catch((error: unknown) => {
+      showNotice(error instanceof Error ? error.message : 'Could not connect.')
+      setPeerStatuses((current) => ({ ...current, [remotePeerId]: 'failed' }))
+    })
+  }
+
+  function disconnectPeer(remotePeerId: string): void {
+    managerRef.current?.close(remotePeerId)
+    setPeerStatuses((current) => {
+      const next = { ...current }
+      delete next[remotePeerId]
+      return next
+    })
+    setPeerRoutes((current) => {
+      const next = { ...current }
+      delete next[remotePeerId]
+      return next
+    })
+    setRemoteStreams((current) => {
+      const next = { ...current }
+      delete next[remotePeerId]
+      return next
+    })
+    setSelectedPeerId((current) => current === remotePeerId ? '' : current)
+  }
+
+  function handleSendFiles(): void {
+    const targetPeerId = getSelectedPeerId()
+    if (!targetPeerId || selectedFiles.length === 0) {
+      showNotice('Choose files and a connected device first.')
+      return
+    }
+    try {
+      transferManager.offerFiles(targetPeerId, selectedFiles)
+      setSelectedFiles([])
+      if (fileInputRef.current) fileInputRef.current.value = ''
+      if (folderInputRef.current) folderInputRef.current.value = ''
+    } catch (error) {
+      showNotice(error instanceof Error ? error.message : 'Could not start the transfer.')
+    }
+  }
+
+  async function acceptTransfer(
+    transfer: TransferView,
+    mode: 'folder' | 'download',
+  ): Promise<void> {
+    try {
+      await transferManager.accept(transfer.transferId, mode)
+    } catch (error) {
+      showNotice(error instanceof Error ? error.message : 'Could not accept this transfer.')
+    }
+  }
+
+  async function startScreenShare(remotePeerId: string): Promise<void> {
+    if (!navigator.mediaDevices?.getDisplayMedia) {
+      showNotice('Screen sharing is not supported in this browser.')
+      return
+    }
+    try {
+      const stream = await navigator.mediaDevices.getDisplayMedia({
+        video: {
+          width: { ideal: 1920, max: 2560 },
+          height: { ideal: 1080, max: 1440 },
+          frameRate: { ideal: 30, max: 60 },
+        },
+        audio: {
+          echoCancellation: false,
+          noiseSuppression: false,
+          autoGainControl: false,
+        },
+      })
+      localStreamsRef.current.set(remotePeerId, stream)
+      await managerRef.current?.startScreenShare(remotePeerId, stream)
+      setActiveSharePeerId(remotePeerId)
+      for (const track of stream.getTracks()) {
+        track.addEventListener('ended', () => {
+          if (!stoppingSharesRef.current.has(remotePeerId)) {
+            void stopScreenShare(remotePeerId)
+          }
+        }, { once: true })
+      }
+    } catch (error) {
+      showNotice(error instanceof Error ? error.message : 'Screen sharing was cancelled.')
+    }
+  }
+
+  async function stopScreenShare(remotePeerId: string): Promise<void> {
+    if (stoppingSharesRef.current.has(remotePeerId)) return
+    stoppingSharesRef.current.add(remotePeerId)
+    try {
+      await managerRef.current?.stopScreenShare(remotePeerId)
+      setActiveSharePeerId((current) => current === remotePeerId ? '' : current)
+    } catch (error) {
+      showNotice(error instanceof Error ? error.message : 'Could not stop screen sharing.')
+    } finally {
+      localStreamsRef.current.delete(remotePeerId)
+      stoppingSharesRef.current.delete(remotePeerId)
+    }
+  }
+
+  async function readClipboard(): Promise<void> {
+    try {
+      setClipboardText(await navigator.clipboard.readText())
+    } catch {
+      showNotice('Clipboard access was denied. Paste the text into the box instead.')
+    }
+  }
+
+  async function copyIncomingClipboard(): Promise<void> {
+    if (!incomingClipboard) return
+    try {
+      await navigator.clipboard.writeText(incomingClipboard.text)
+      setIncomingClipboard(null)
+      showNotice('Copied to clipboard.')
+    } catch {
+      showNotice('Clipboard write was denied. Select and copy the text manually.')
+    }
+  }
+
+  const pendingTransfers = transfers.filter((item) =>
+    item.direction === 'receiving' && item.status === 'waiting')
+  const visibleTransfers = transfers.filter((item) =>
+    item.status === 'waiting' ||
+    item.status === 'transferring' ||
+    (item.direction === 'receiving' && item.status === 'complete' && Boolean(item.downloads?.length)))
+  const selectablePeers = connectedPeers()
+  const targetPeerId = getSelectedPeerId()
+  const activeDevices = activePeers()
+
+  return (
+    <main className="app-shell">
+      <header className="topbar">
+        <a className="brand" href="/" aria-label="LAN Bridge home">
+          <span className="brand-mark" aria-hidden="true">↗</span>
+          <span>lan<span className="brand-light">bridge</span></span>
+        </a>
+        <div className="topbar-right">
+          <span className={`connection-pill connection-${status}`}>
+            <span className="connection-dot" />
+            {status === 'connected' ? 'Ready to connect' : status}
+          </span>
+          <span className="device-label">{deviceName}</span>
+        </div>
+      </header>
+
+      <section className="intro">
+        <div>
+          <p className="eyebrow">PRIVATE BY DESIGN</p>
+          <h1>Send files, simply.</h1>
+          <p className="intro-copy">
+            Connect your devices, then choose what to send.
+          </p>
+        </div>
+      </section>
+
+      <section className="pair-card panel">
+        <div className="section-heading">
+          <div>
+            <p className="eyebrow">CONNECTION</p>
+            <h2>Connect your devices</h2>
+          </div>
+        </div>
+        <div className="pair-options">
+          <section className="pair-option">
+            <div className="pair-option-heading">
+              <strong>{roomCode ? 'Your room is ready' : 'Create a room'}</strong>
+              <small>
+                {roomCode
+                  ? 'Share this code or scan the QR with your other device.'
+                  : 'Generate a code to connect another device.'}
+              </small>
+            </div>
+            {roomCode ? (
+              <div className="room-code-content">
+                <div className="room-display" role="group" aria-label="Your room code">
+                  <span>Pairing code</span>
+                  <strong>{roomCode}</strong>
+                  <small>Expires in 10 minutes</small>
+                </div>
+                <div className="room-actions">
+                  <button
+                    className="button button-secondary"
+                    type="button"
+                    onClick={() => setShowRoomQr(true)}
+                  >
+                    Show QR
+                  </button>
+                  <button
+                    className="text-button"
+                    type="button"
+                    onClick={() => client.createRoom()}
+                  >
+                    Create new code
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <button className="button button-primary create-room-button" type="button" onClick={() => client.createRoom()}>
+                Create code
+              </button>
+            )}
+          </section>
+
+          <form
+            className="pair-option join-option"
+            onSubmit={(event) => {
+              event.preventDefault()
+              client.joinRoom(joinCode)
+            }}
+          >
+            <div className="pair-option-heading">
+              <strong>Join with a code</strong>
+              <small>Enter the 6-digit code shown on your other device.</small>
+            </div>
+            <div className="join-form-controls">
+              <input
+                value={joinCode}
+                onChange={(event) => setJoinCode(event.target.value.replace(/\D/g, '').slice(0, 6))}
+                placeholder="6-digit code"
+                inputMode="numeric"
+                aria-label="Room code"
+                maxLength={6}
+              />
+              <button className="button button-secondary" type="submit" disabled={joinCode.length !== 6}>
+                Join
+              </button>
+            </div>
+          </form>
+        </div>
+      </section>
+
+      <nav className="view-switch" aria-label="App sections">
+        <button
+          className={activeView === 'files' ? 'view-switch-active' : ''}
+          type="button"
+          aria-pressed={activeView === 'files'}
+          onClick={() => setActiveView('files')}
+        >
+          Files
+          {pendingTransfers.length > 0 && <span className="view-badge">{pendingTransfers.length}</span>}
+        </button>
+        <button
+          className={activeView === 'tools' ? 'view-switch-active' : ''}
+          type="button"
+          aria-pressed={activeView === 'tools'}
+          onClick={() => setActiveView('tools')}
+        >
+          More tools
+        </button>
+      </nav>
+
+      {activeView === 'files' && (
+        <>
+          <div className={`content-grid ${activeDevices.length === 0 ? 'content-grid-single' : ''}`}>
+            {activeDevices.length > 0 && (
+              <section className="panel devices-panel">
+                <div className="section-heading">
+                  <div>
+                    <p className="eyebrow">CONNECTED</p>
+                    <h2>Devices <span className="count-badge">{activeDevices.length}</span></h2>
+                  </div>
+                </div>
+                <div className="device-list">
+                  {activeDevices.map((peer) => (
+                    <article className="device-card" key={peer.peerId}>
+                      <span className="device-avatar">{peer.deviceName.slice(0, 1).toUpperCase()}</span>
+                      <div className="device-copy">
+                        <strong>{peer.deviceName}</strong>
+                        <small>
+                          {peerStatuses[peer.peerId] === 'connected'
+                            ? `${peerRoutes[peer.peerId] ?? 'Direct connection ready'}`
+                            : 'Connecting…'}
+                        </small>
+                      </div>
+                      <button
+                        className="button button-danger"
+                        type="button"
+                        onClick={() => disconnectPeer(peer.peerId)}
+                      >
+                        Disconnect
+                      </button>
+                    </article>
+                  ))}
+                </div>
+              </section>
+            )}
+
+            <section className="panel send-panel">
+          <div className="section-heading">
+            <div>
+              <p className="eyebrow">SEND FILES</p>
+              <h2>Drop. Choose. Send.</h2>
+            </div>
+            <span className="feature-icon">↗</span>
+          </div>
+          <div
+            className="drop-zone"
+            onDragOver={(event) => event.preventDefault()}
+            onDrop={(event) => {
+              event.preventDefault()
+              setSelectedFiles((current) => [...current, ...Array.from(event.dataTransfer.files)])
+            }}
+          >
+            <span className="drop-icon">⇧</span>
+            <strong>Drop files here</strong>
+            <span>or pick files or a whole folder</span>
+            <div className="pick-actions">
+              <button className="button button-secondary" type="button" onClick={() => fileInputRef.current?.click()}>
+                Choose files
+              </button>
+              <button className="text-button" type="button" onClick={() => folderInputRef.current?.click()}>
+                Choose folder
+              </button>
+            </div>
+            <input
+              ref={fileInputRef}
+              className="visually-hidden"
+              type="file"
+              multiple
+              onChange={(event) => setSelectedFiles(Array.from(event.target.files ?? []))}
+            />
+            <input
+              ref={folderInputRef}
+              className="visually-hidden"
+              type="file"
+              multiple
+              onChange={(event) => setSelectedFiles(Array.from(event.target.files ?? []))}
+            />
+          </div>
+          {selectedFiles.length > 0 && (
+            <div className="selected-files">
+              <div className="selected-summary">
+                <strong>{selectedFiles.length} file{selectedFiles.length === 1 ? '' : 's'} selected</strong>
+                <span>{formatBytes(selectedFiles.reduce((sum, file) => sum + file.size, 0))}</span>
+              </div>
+              <ul>
+                {selectedFiles.slice(0, 4).map((file, index) => (
+                  <li key={`${file.name}-${index}`}>
+                    <span>{(file as File & { webkitRelativePath?: string }).webkitRelativePath || file.name}</span>
+                    <small>{formatBytes(file.size)}</small>
+                  </li>
+                ))}
+                {selectedFiles.length > 4 && <li className="more-files">and {selectedFiles.length - 4} more</li>}
+              </ul>
+              <div className="send-controls">
+                {selectablePeers.length > 1 ? (
+                  <select
+                    value={targetPeerId}
+                    onChange={(event) => setSelectedPeerId(event.target.value)}
+                    aria-label="Send files to"
+                  >
+                    <option value="" disabled>Choose a device</option>
+                    {selectablePeers.map((peer) => (
+                      <option key={peer.peerId} value={peer.peerId}>{peer.deviceName}</option>
+                    ))}
+                  </select>
+                ) : selectablePeers.length === 1 ? (
+                  <div className="selected-device" aria-label={`Sending to ${selectablePeers[0].deviceName}`}>
+                    <span className="selected-device-dot" />
+                    <strong>{selectablePeers[0].deviceName}</strong>
+                  </div>
+                ) : (
+                  <span className="target-hint">Connect a device before sending files.</span>
+                )}
+                <button
+                  className="button button-primary"
+                  type="button"
+                  onClick={handleSendFiles}
+                  disabled={!targetPeerId}
+                >
+                  Send files
+                </button>
+              </div>
+            </div>
+          )}
+            </section>
+          </div>
+        </>
+      )}
+
+      {activeView === 'tools' && (
+        <section className="tools-grid">
+        <section className="panel tool-panel clipboard-panel">
+          <div className="section-heading">
+            <div>
+              <p className="eyebrow">CLIPBOARD</p>
+              <h2>Share a snippet</h2>
+            </div>
+            <span className="feature-icon">▤</span>
+          </div>
+          <textarea
+            value={clipboardText}
+            onChange={(event) => setClipboardText(event.target.value)}
+            placeholder="Paste a link, note, or code snippet…"
+            rows={4}
+          />
+          <div className="tool-actions">
+            <button className="text-button" type="button" onClick={() => void readClipboard()}>
+              Read this device’s clipboard
+            </button>
+            <button
+              className="button button-secondary"
+              type="button"
+              disabled={!targetPeerId || !clipboardText.trim()}
+              onClick={() => {
+                try {
+                  transferManager.sendClipboard(targetPeerId, clipboardText)
+                  showNotice('Snippet sent. The other device must choose to copy it.')
+                } catch (error) {
+                  showNotice(error instanceof Error ? error.message : 'Could not share the clipboard.')
+                }
+              }}
+            >
+              Send snippet
+            </button>
+          </div>
+        </section>
+
+        <section className="panel tool-panel mirror-panel">
+          <div className="section-heading">
+            <div>
+              <p className="eyebrow">SCREEN + AUDIO</p>
+              <h2>Mirror a screen</h2>
+            </div>
+            <span className="feature-icon">▣</span>
+          </div>
+          <p className="tool-description">
+            Share a display with a connected device. Your browser will ask you to choose what to share.
+          </p>
+          <div className="tool-actions">
+            {activeSharePeerId ? (
+              <button
+                className="button button-danger"
+                type="button"
+                onClick={() => void stopScreenShare(activeSharePeerId)}
+              >
+                Stop sharing
+              </button>
+            ) : (
+              <>
+                {selectablePeers.length > 1 ? (
+                  <select
+                    value={targetPeerId}
+                    onChange={(event) => setSelectedPeerId(event.target.value)}
+                    aria-label="Mirror to"
+                  >
+                    <option value="" disabled>Choose a device</option>
+                    {selectablePeers.map((peer) => (
+                      <option key={peer.peerId} value={peer.peerId}>{peer.deviceName}</option>
+                    ))}
+                  </select>
+                ) : selectablePeers.length === 1 ? (
+                  <div className="selected-device" aria-label={`Sharing with ${selectablePeers[0].deviceName}`}>
+                    <span className="selected-device-dot" />
+                    <strong>{selectablePeers[0].deviceName}</strong>
+                  </div>
+                ) : (
+                  <span className="target-hint">Connect a device to share your screen.</span>
+                )}
+                {selectablePeers.length > 0 && (
+                  <button
+                    className="button button-secondary"
+                    type="button"
+                    disabled={!targetPeerId}
+                    onClick={() => void startScreenShare(targetPeerId)}
+                  >
+                    Share screen
+                  </button>
+                )}
+              </>
+            )}
+          </div>
+        </section>
+        </section>
+      )}
+
+      {activeView === 'files' && visibleTransfers.length > 0 && (
+        <section className="panel transfers-panel">
+          <div className="section-heading">
+            <div>
+              <p className="eyebrow">ACTIVITY</p>
+              <h2>Transfers</h2>
+            </div>
+          </div>
+          <div className="transfer-list">
+            {visibleTransfers.map((transfer) => {
+              const peer = peers.find((item) => item.peerId === transfer.peerId)
+              const progress = transfer.totalBytes === 0
+                ? 100
+                : Math.round(transfer.bytesTransferred / transfer.totalBytes * 100)
+              return (
+                <article className="transfer-item" key={transfer.transferId}>
+                  <div className="transfer-main">
+                    <div className="transfer-icon">{transfer.direction === 'sending' ? '↑' : '↓'}</div>
+                    <div className="transfer-copy">
+                      <strong>{transfer.files.length === 1
+                        ? transfer.files[0].name
+                        : `${transfer.files.length} files`}</strong>
+                      <small>
+                        {peer?.deviceName ?? 'Device'} · {transfer.status === 'complete'
+                          ? 'Complete'
+                          : transfer.status === 'waiting'
+                            ? 'Waiting for approval'
+                            : `${formatBytes(transfer.bytesTransferred)} of ${formatBytes(transfer.totalBytes)}`}
+                      </small>
+                    </div>
+                    {transfer.status === 'transferring' && (
+                      <button
+                        className="text-button"
+                        type="button"
+                        onClick={() => transferManager.cancel(transfer.transferId)}
+                      >
+                        Cancel
+                      </button>
+                    )}
+                    {transfer.status === 'complete' && transfer.downloads && (
+                      <div className="download-list">
+                        {transfer.downloads.map((download) => (
+                          <a
+                            className="button button-primary download-button"
+                            href={download.url}
+                            download={download.name}
+                            key={download.url}
+                            onClick={() => transferManager.releaseDownload(download.url)}
+                          >
+                            {transfer.downloads?.length === 1
+                              ? `Download ${download.name}`
+                              : download.name}
+                          </a>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                  {transfer.status === 'transferring' && (
+                    <div
+                      className="progress-track"
+                      role="progressbar"
+                      aria-valuenow={progress}
+                      aria-valuemin={0}
+                      aria-valuemax={100}
+                    >
+                      <span style={{ width: `${progress}%` }} />
+                    </div>
+                  )}
+                  {transfer.direction === 'receiving' && transfer.status === 'waiting' && (
+                    <div className="offer-actions">
+                      <button
+                        className="button button-primary"
+                        type="button"
+                        onClick={() => void acceptTransfer(transfer, 'download')}
+                      >
+                        {transfer.files.length === 1
+                          ? 'Accept file'
+                          : `Accept all ${transfer.files.length} files`}
+                      </button>
+                      {typeof (window as Window & {
+                        showDirectoryPicker?: () => Promise<FileSystemDirectoryHandle>
+                      }).showDirectoryPicker === 'function' && (
+                        <button
+                          className="button button-secondary"
+                          type="button"
+                          onClick={() => void acceptTransfer(transfer, 'folder')}
+                        >
+                          Save to folder
+                        </button>
+                      )}
+                      <button
+                        className="text-button"
+                        type="button"
+                        onClick={() => transferManager.decline(transfer.transferId)}
+                      >
+                        Decline
+                      </button>
+                    </div>
+                  )}
+                </article>
+              )
+            })}
+          </div>
+        </section>
+      )}
+
+      {activeView === 'tools' && Object.keys(remoteStreams).length > 0 && (
+        <section className="panel mirror-output">
+          <div className="section-heading">
+            <div>
+              <p className="eyebrow">INCOMING MIRROR</p>
+              <h2>Shared screens</h2>
+            </div>
+          </div>
+          <div className="mirror-streams">
+            {Object.entries(remoteStreams).map(([remotePeerId, stream]) => (
+              <article key={remotePeerId} className="remote-screen">
+                <video
+                  autoPlay
+                  playsInline
+                  controls
+                  ref={(video) => {
+                    if (video && video.srcObject !== stream) video.srcObject = stream
+                  }}
+                />
+                <span>{peers.find((peer) => peer.peerId === remotePeerId)?.deviceName ?? 'Nearby device'}</span>
+              </article>
+            ))}
+          </div>
+        </section>
+      )}
+
+      {activeView === 'files' && pendingTransfers.length > 0 && (
+        <p className="privacy-note">
+          Incoming files are never saved until you accept a transfer.
+        </p>
+      )}
+
+      {notice && <div className="toast" role="status">{notice}</div>}
+
+      {incomingClipboard && (
+        <div className="modal-backdrop" role="presentation">
+          <section className="clipboard-modal" role="dialog" aria-modal="true" aria-labelledby="clipboard-title">
+            <p className="eyebrow">INCOMING SNIPPET</p>
+            <h2 id="clipboard-title">Copy shared text?</h2>
+            <p className="modal-subtitle">
+              {peers.find((peer) => peer.peerId === incomingClipboard.peerId)?.deviceName ?? 'A nearby device'} shared text with you.
+            </p>
+            <textarea readOnly value={incomingClipboard.text} rows={6} />
+            <div className="tool-actions">
+              <button className="text-button" type="button" onClick={() => setIncomingClipboard(null)}>
+                Dismiss
+              </button>
+              <button className="button button-primary" type="button" onClick={() => void copyIncomingClipboard()}>
+                Copy to clipboard
+              </button>
+            </div>
+          </section>
+        </div>
+      )}
+
+      {showRoomQr && roomCode && (
+        <div className="modal-backdrop" role="presentation">
+          <section className="clipboard-modal qr-modal" role="dialog" aria-modal="true" aria-labelledby="room-qr-title">
+            <p className="eyebrow">QUICK PAIR</p>
+            <h2 id="room-qr-title">Scan to join this room</h2>
+            <p className="modal-subtitle">
+              Scan with another device, then tap Join.
+            </p>
+            <div className="qr-code-wrap">
+              <QRCodeSVG
+                value={`${window.location.origin}/?code=${roomCode}`}
+                size={208}
+                bgColor="#ffffff"
+                fgColor="#10241d"
+                level="M"
+              />
+            </div>
+            <div className="tool-actions">
+              <button className="text-button" type="button" onClick={() => setShowRoomQr(false)}>
+                Close
+              </button>
+              <button
+                className="button button-primary"
+                type="button"
+                onClick={() => {
+                  void navigator.clipboard.writeText(`${window.location.origin}/?code=${roomCode}`)
+                    .then(() => showNotice('Pairing link copied.'))
+                    .catch(() => showNotice('Could not access the clipboard.'))
+                }}
+              >
+                Copy pairing link
+              </button>
+            </div>
+          </section>
+        </div>
+      )}
+
+      <footer className="footer">
+        <span>LAN Bridge</span>
+        <span>Direct transfers · No account required</span>
+      </footer>
+    </main>
+  )
+}
+
+export default App
