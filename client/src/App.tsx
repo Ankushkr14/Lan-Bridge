@@ -12,6 +12,7 @@ import { createRandomId } from './utils/randomId'
 import './App.css'
 
 const DEVICE_ID_STORAGE_KEY = 'lan-bridge-device-id'
+const ROOM_CODE_STORAGE_KEY = 'lan-bridge-room-code'
 
 function getSignalingUrl(): string {
   const configuredUrl = import.meta.env.VITE_SIGNALING_URL?.trim()
@@ -55,7 +56,9 @@ function App() {
   const [peerRoutes, setPeerRoutes] = useState<Record<string, string>>({})
   const [remoteStreams, setRemoteStreams] = useState<Record<string, MediaStream>>({})
   const [transfers, setTransfers] = useState<TransferView[]>([])
-  const [roomCode, setRoomCode] = useState('')
+  const [roomCode, setRoomCode] = useState(
+    () => window.localStorage.getItem(ROOM_CODE_STORAGE_KEY) ?? '',
+  )
   const [joinCode, setJoinCode] = useState(
     () => new URLSearchParams(window.location.search).get('code')?.replace(/\D/g, '').slice(0, 6) ?? '',
   )
@@ -124,6 +127,7 @@ function App() {
       },
       (remotePeerId, text) => setIncomingClipboard({ peerId: remotePeerId, text }),
       (message) => showNotice(message),
+      getDeviceId(),
     )
   }
 
@@ -150,17 +154,18 @@ function App() {
       deviceId,
       (nextStatus) => {
         setStatus(nextStatus)
-        if (nextStatus === 'disconnected') setRoomCode('')
       },
       (lobbyPeers) => {
         const peersById = new Map(lobbyPeers.map((peer) => [peer.peerId, peer]))
         for (const peer of roomPeersRef.current.values()) {
           peersById.set(peer.peerId, peer)
         }
+        for (const peer of lobbyPeers) roomPeersRef.current.set(peer.peerId, peer)
         setPeers(Array.from(peersById.values()))
       },
       (id) => {
         managerRef.current?.dispose()
+        roomPeersRef.current.clear()
         managerRef.current = new PeerConnectionManager(
           id,
           (message) => client.sendSignal(message),
@@ -170,7 +175,10 @@ function App() {
           (remotePeerId, route) => {
             setPeerRoutes((current) => ({ ...current, [remotePeerId]: route }))
           },
-          (remotePeerId, channel) => transferManager.attachChannel(remotePeerId, channel),
+          (remotePeerId, channel) => {
+            const remoteDeviceId = roomPeersRef.current.get(remotePeerId)?.deviceId ?? remotePeerId
+            transferManager.attachChannel(remotePeerId, channel, remoteDeviceId)
+          },
           (remotePeerId, stream) => {
             setRemoteStreams((current) => {
               const next = { ...current }
@@ -180,8 +188,17 @@ function App() {
             })
           },
         )
+        const savedRoomCode = window.localStorage.getItem(ROOM_CODE_STORAGE_KEY)
+        if (savedRoomCode) client.joinRoom(savedRoomCode)
       },
-      setRoomCode,
+      (nextRoomCode) => {
+        setRoomCode(nextRoomCode)
+        try {
+          window.localStorage.setItem(ROOM_CODE_STORAGE_KEY, nextRoomCode)
+        } catch {
+          showNotice('Could not save the room code for reconnecting after a reload.')
+        }
+      },
       (message: SignalMessage) => {
         if (message.type === 'PEER_JOINED_ROOM') {
           roomPeersRef.current.set(message.peer.peerId, message.peer)
@@ -209,11 +226,16 @@ function App() {
             return next
           })
         } else if (message.type === 'ROOM_ERROR') {
+          if (message.message.includes('invalid or has expired')) {
+            window.localStorage.removeItem(ROOM_CODE_STORAGE_KEY)
+            setRoomCode('')
+          }
           showNotice(message.message)
         } else if (message.type === 'ROOM_JOINED') {
           setRoomCode(message.roomCode)
           setJoinCode('')
         } else if (message.type === 'ROOM_EXPIRED') {
+          window.localStorage.removeItem(ROOM_CODE_STORAGE_KEY)
           setRoomCode('')
           showNotice(message.message)
         } else if (
@@ -231,12 +253,15 @@ function App() {
   )
 
   useEffect(() => {
+    void transferManager.initialize().catch((error: unknown) => {
+      showNotice(error instanceof Error ? error.message : 'Could not restore paused transfers.')
+    })
     client.connect()
     return () => {
       client.disconnect()
       managerRef.current?.dispose()
     }
-  }, [client])
+  }, [client, transferManager])
 
   useEffect(() => {
     const url = new URL(window.location.href)
@@ -304,14 +329,19 @@ function App() {
     setSelectedPeerId((current) => current === remotePeerId ? '' : current)
   }
 
-  function handleSendFiles(): void {
+  async function handleSendFiles(): Promise<void> {
     const targetPeerId = getSelectedPeerId()
     if (!targetPeerId || selectedFiles.length === 0) {
       showNotice('Choose files and a connected device first.')
       return
     }
+    const targetPeer = peers.find((peer) => peer.peerId === targetPeerId)
+    if (!targetPeer) {
+      showNotice('The selected device is no longer connected.')
+      return
+    }
     try {
-      transferManager.offerFiles(targetPeerId, selectedFiles)
+      await transferManager.offerFiles(targetPeerId, targetPeer.deviceId, selectedFiles)
       setSelectedFiles([])
       if (fileInputRef.current) fileInputRef.current.value = ''
       if (folderInputRef.current) folderInputRef.current.value = ''
@@ -402,6 +432,7 @@ function App() {
   const visibleTransfers = transfers.filter((item) =>
     item.status === 'waiting' ||
     item.status === 'transferring' ||
+    item.status === 'paused' ||
     (item.direction === 'receiving' && item.status === 'complete' && Boolean(item.downloads?.length)))
   const selectablePeers = connectedPeers()
   const targetPeerId = getSelectedPeerId()
@@ -645,7 +676,7 @@ function App() {
                 <button
                   className="button button-primary"
                   type="button"
-                  onClick={handleSendFiles}
+                  onClick={() => void handleSendFiles()}
                   disabled={!targetPeerId}
                 >
                   Send files
@@ -765,7 +796,7 @@ function App() {
           <div className="transfer-list">
             {visibleTransfers.map((transfer) => {
               const peer = peers.find((item) => item.peerId === transfer.peerId)
-              const supportsFolderSaving = typeof (window as Window & {
+              const supportsFolderSaving = typeof (window as {
                 showDirectoryPicker?: () => Promise<FileSystemDirectoryHandle>
               }).showDirectoryPicker === 'function'
               const requiresFolderSaving = transfer.totalBytes > MEMORY_DOWNLOAD_LIMIT
@@ -785,10 +816,13 @@ function App() {
                           ? 'Complete'
                           : transfer.status === 'waiting'
                             ? 'Waiting for approval'
-                            : `${formatBytes(transfer.bytesTransferred)} of ${formatBytes(transfer.totalBytes)}`}
+                            : transfer.status === 'paused'
+                              ? transfer.message ?? 'Paused'
+                              : transfer.message ??
+                                `${formatBytes(transfer.bytesTransferred)} of ${formatBytes(transfer.totalBytes)}`}
                       </small>
                     </div>
-                    {transfer.status === 'transferring' && (
+                    {(transfer.status === 'transferring' || transfer.status === 'paused') && (
                       <button
                         className="text-button"
                         type="button"
@@ -815,7 +849,7 @@ function App() {
                       </div>
                     )}
                   </div>
-                  {transfer.status === 'transferring' && (
+                  {(transfer.status === 'transferring' || transfer.status === 'paused') && (
                     <div
                       className="progress-track"
                       role="progressbar"
@@ -826,20 +860,39 @@ function App() {
                       <span style={{ width: `${progress}%` }} />
                     </div>
                   )}
-                  {transfer.direction === 'receiving' && transfer.status === 'waiting' && (
+                  {transfer.direction === 'receiving' &&
+                    (transfer.status === 'waiting' || transfer.status === 'paused') && (
                     <div className="offer-actions">
                       <button
                         className="button button-primary"
                         type="button"
-                        onClick={() => void acceptTransfer(transfer, 'download')}
+                        disabled={
+                          transfer.status === 'paused' &&
+                          peerStatuses[transfer.peerId] !== 'connected'
+                        }
+                        onClick={() => void acceptTransfer(
+                          transfer,
+                          transfer.saveToFolder ||
+                            (transfer.status === 'waiting' &&
+                              requiresFolderSaving &&
+                              supportsFolderSaving)
+                            ? 'folder'
+                            : 'download',
+                        )}
                       >
-                        {requiresFolderSaving && supportsFolderSaving
-                          ? 'Save to folder'
+                        {transfer.status === 'paused'
+                          ? transfer.saveToFolder
+                            ? 'Resume to folder'
+                            : 'Resume transfer'
+                          : requiresFolderSaving && supportsFolderSaving
+                            ? 'Save to folder'
                           : transfer.files.length === 1
                             ? 'Accept file'
                             : `Accept all ${transfer.files.length} files`}
                       </button>
-                      {supportsFolderSaving && !requiresFolderSaving && (
+                      {transfer.status === 'waiting' &&
+                        supportsFolderSaving &&
+                        !requiresFolderSaving && (
                         <button
                           className="button button-secondary"
                           type="button"
@@ -848,13 +901,15 @@ function App() {
                           Save to folder
                         </button>
                       )}
-                      <button
-                        className="text-button"
-                        type="button"
-                        onClick={() => transferManager.decline(transfer.transferId)}
-                      >
-                        Decline
-                      </button>
+                      {transfer.status === 'waiting' && (
+                        <button
+                          className="text-button"
+                          type="button"
+                          onClick={() => transferManager.decline(transfer.transferId)}
+                        >
+                          Decline
+                        </button>
+                      )}
                     </div>
                   )}
                 </article>

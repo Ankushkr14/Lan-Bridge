@@ -21,6 +21,7 @@ interface PeerSession {
 
 export class PeerConnectionManager {
   private readonly sessions = new Map<string, PeerSession>()
+  private readonly reconnectTimers = new Map<string, number>()
   private readonly localPeerId: string
   private readonly sendSignal: (message: PeerSignal) => void
   private readonly onStatus: (peerId: string, status: PeerConnectionStatus) => void
@@ -45,6 +46,7 @@ export class PeerConnectionManager {
   }
 
   async connect(peerId: string): Promise<void> {
+    this.clearReconnectTimer(peerId)
     const existing = this.sessions.get(peerId)
     if (
       existing &&
@@ -52,7 +54,10 @@ export class PeerConnectionManager {
       existing.connection.connectionState !== 'disconnected' &&
       existing.connection.connectionState !== 'closed'
     ) return
-    existing?.connection.close()
+    if (existing) {
+      for (const sender of existing.screenSenders) sender.track?.stop()
+      existing.connection.close()
+    }
     this.sessions.delete(peerId)
 
     const session = this.getOrCreateSession(peerId)
@@ -153,6 +158,7 @@ export class PeerConnectionManager {
   }
 
   close(peerId: string): void {
+    this.clearReconnectTimer(peerId)
     const session = this.sessions.get(peerId)
     if (!session) return
     for (const sender of session.screenSenders) sender.track?.stop()
@@ -222,9 +228,12 @@ export class PeerConnectionManager {
         this.onStatus(peerId, state)
       }
       if (state === 'connected') {
+        this.clearReconnectTimer(peerId)
         void this.inspectRoute(peerId, connection).catch((error: unknown) => {
           console.error('Could not inspect WebRTC route', error)
         })
+      } else if (state === 'disconnected' || state === 'failed') {
+        this.scheduleReconnect(peerId, state === 'failed' ? 1000 : 4000)
       }
     })
 
@@ -241,7 +250,34 @@ export class PeerConnectionManager {
     this.onDataChannel(peerId, channel)
     channel.binaryType = 'arraybuffer'
     channel.addEventListener('open', () => this.onStatus(peerId, 'connected'))
-    channel.addEventListener('close', () => this.onStatus(peerId, 'disconnected'))
+    channel.addEventListener('close', () => {
+      this.onStatus(peerId, 'disconnected')
+      if (
+        session.connection.connectionState === 'disconnected' ||
+        session.connection.connectionState === 'failed'
+      ) {
+        this.scheduleReconnect(peerId, 1000)
+      }
+    })
+  }
+
+  private scheduleReconnect(peerId: string, delayMs: number): void {
+    if (this.reconnectTimers.has(peerId)) return
+    const timer = window.setTimeout(() => {
+      this.reconnectTimers.delete(peerId)
+      void this.connect(peerId).catch((error: unknown) => {
+        this.onStatus(peerId, 'failed')
+        console.error('Could not reconnect to peer', error)
+      })
+    }, delayMs)
+    this.reconnectTimers.set(peerId, timer)
+  }
+
+  private clearReconnectTimer(peerId: string): void {
+    const timer = this.reconnectTimers.get(peerId)
+    if (timer === undefined) return
+    window.clearTimeout(timer)
+    this.reconnectTimers.delete(peerId)
   }
 
   private async addIceCandidate(

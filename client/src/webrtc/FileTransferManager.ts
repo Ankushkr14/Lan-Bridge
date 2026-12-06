@@ -7,10 +7,24 @@ import {
   type FileManifest,
 } from '@lan-bridge/shared'
 import { createRandomId } from '../utils/randomId'
+import {
+  deleteIncomingResume,
+  deleteOutgoingResume,
+  deleteResumeData,
+  getResumeFile,
+  getResumeOffset,
+  listIncomingResumes,
+  listOutgoingResumes,
+  saveIncomingResume,
+  saveOutgoingResume,
+  type OutgoingResumeRecord,
+  supportsPersistentStorage,
+} from './ResumeStore'
 
 export type TransferStatus =
   | 'waiting'
   | 'transferring'
+  | 'paused'
   | 'complete'
   | 'declined'
   | 'cancelled'
@@ -25,6 +39,7 @@ export interface TransferView {
   bytesTransferred: number
   totalBytes: number
   message?: string
+  saveToFolder?: boolean
   downloads?: TransferDownload[]
 }
 
@@ -36,26 +51,33 @@ export interface TransferDownload {
 interface IncomingTransfer {
   transferId: string
   peerId: string
-  channel: RTCDataChannel
+  senderDeviceId: string
+  channel?: RTCDataChannel
   files: FileManifest[]
   sink?: ReceiveSink
   accepting: boolean
+  saveToFolder: boolean
   nextFileIndex: number
   offsets: Map<number, bigint>
 }
 
 interface OutgoingTransfer {
   peerId: string
-  channel: RTCDataChannel
-  files: File[]
+  peerDeviceId: string
+  channel?: RTCDataChannel
+  files?: File[]
+  sourceSignature: string
   cancelled: boolean
   abortController: AbortController
+  generation: number
 }
 
 interface ReceiveSink {
   write(file: FileManifest, chunk: ArrayBuffer, offset: bigint): Promise<void>
   finishFile(file: FileManifest): Promise<void>
+  getOffsets(): Promise<bigint[]>
   finishBatch(): Promise<TransferDownload[] | null>
+  pause(): Promise<void>
   cancel(): Promise<void>
 }
 
@@ -91,19 +113,68 @@ function sanitizedFiles(files: File[]): FileManifest[] {
   })
 }
 
+function sourceSignature(files: File[]): string {
+  return JSON.stringify(files.map((file) => ({
+    path: (file as File & { webkitRelativePath?: string }).webkitRelativePath || file.name,
+    size: file.size,
+    lastModified: file.lastModified,
+    type: file.type,
+  })))
+}
+
+function manifestsMatch(left: FileManifest[], right: FileManifest[]): boolean {
+  return left.length === right.length && left.every((file, index) => {
+    const other = right[index]
+    return file.index === other.index &&
+      file.name === other.name &&
+      file.relativePath === other.relativePath &&
+      file.size === other.size &&
+      file.mimeType === other.mimeType
+  })
+}
+
+function parseResumeOffsets(value: unknown, files: FileManifest[]): bigint[] {
+  if (value === undefined) return files.map(() => 0n)
+  if (!Array.isArray(value) || value.length !== files.length) {
+    throw new Error('The receiver sent invalid resume offsets.')
+  }
+  return value.map((entry: unknown, index: number) => {
+    if (
+      !entry ||
+      typeof entry !== 'object' ||
+      !('fileIndex' in entry) ||
+      entry.fileIndex !== index ||
+      !('offset' in entry) ||
+      typeof entry.offset !== 'string' ||
+      !/^\d+$/.test(entry.offset)
+    ) {
+      throw new Error('The receiver sent invalid resume offsets.')
+    }
+    const offset = BigInt(entry.offset)
+    if (offset > BigInt(files[index].size)) {
+      throw new Error('The receiver resume offset exceeds the file size.')
+    }
+    return offset
+  })
+}
+
 function makeTransferId(): string {
   return createRandomId()
 }
 
 export class FileTransferManager {
   private readonly channels = new Map<string, RTCDataChannel>()
+  private readonly peerDeviceIds = new Map<string, string>()
+  private readonly channelRebinds = new Map<string, Promise<void>>()
   private readonly incoming = new Map<string, IncomingTransfer>()
   private readonly outgoing = new Map<string, OutgoingTransfer>()
   private readonly onTransfer: (transfer: TransferView) => void
   private readonly onIncomingOffer: (transfer: TransferView) => void
   private readonly onClipboardText: (peerId: string, text: string) => void
   private readonly onError: (message: string) => void
+  private readonly localDeviceId: string
   private readonly views = new Map<string, TransferView>()
+  private initializationPromise?: Promise<void>
   private receiveQueue = Promise.resolve()
 
   constructor(
@@ -111,41 +182,356 @@ export class FileTransferManager {
     onIncomingOffer: (transfer: TransferView) => void,
     onClipboardText: (peerId: string, text: string) => void,
     onError: (message: string) => void,
+    localDeviceId: string,
   ) {
     this.onTransfer = onTransfer
     this.onIncomingOffer = onIncomingOffer
     this.onClipboardText = onClipboardText
     this.onError = onError
+    this.localDeviceId = localDeviceId
   }
 
-  attachChannel(peerId: string, channel: RTCDataChannel): void {
+  initialize(): Promise<void> {
+    if (!this.initializationPromise) {
+      this.initializationPromise = this.restorePendingTransfers().catch((error: unknown) => {
+        this.initializationPromise = undefined
+        throw error
+      })
+    }
+    return this.initializationPromise
+  }
+
+  attachChannel(peerId: string, channel: RTCDataChannel, peerDeviceId: string): void {
     this.channels.set(peerId, channel)
+    this.peerDeviceIds.set(peerId, peerDeviceId)
+    for (const transfer of this.incoming.values()) {
+      if (transfer.senderDeviceId !== peerDeviceId) continue
+      const previousChannel = transfer.channel
+      transfer.peerId = peerId
+      transfer.channel = channel
+      const current = this.views.get(transfer.transferId)
+      if (previousChannel && previousChannel !== channel) {
+        if (current) {
+          this.update({
+            ...current,
+            peerId,
+            status: 'paused',
+            message: 'Reconnecting and saving progress.',
+          })
+        }
+        if (transfer.sink) {
+          const rebind = this.receiveQueue.then(async () => {
+            await transfer.sink?.pause()
+            const offsets = await transfer.sink?.getOffsets() ?? []
+            transfer.offsets = new Map(offsets.map((offset, index) => [index, offset]))
+            const view = this.views.get(transfer.transferId)
+            if (view) {
+              this.update({
+                ...view,
+                status: 'paused',
+                bytesTransferred: Number(offsets.reduce((sum, offset) => sum + offset, 0n)),
+                message: 'Connection restored. Resume to continue.',
+              })
+            }
+          }).catch((error: unknown) => {
+            this.onError(error instanceof Error ? error.message : 'Could not save transfer progress.')
+          })
+          this.receiveQueue = rebind
+          this.channelRebinds.set(transfer.transferId, rebind)
+        }
+      } else if (current) {
+        this.update({ ...current, peerId })
+      }
+    }
+    for (const [transferId, transfer] of this.outgoing) {
+      if (transfer.peerDeviceId !== peerDeviceId) continue
+      const previousChannel = transfer.channel
+      if (previousChannel && previousChannel !== channel) {
+        transfer.generation += 1
+        transfer.abortController.abort()
+        transfer.abortController = new AbortController()
+      }
+      transfer.peerId = peerId
+      transfer.channel = channel
+      const current = this.views.get(transferId)
+      if (current) {
+        this.update({
+          ...current,
+          peerId,
+          ...(previousChannel && previousChannel !== channel
+            ? {
+              status: 'paused',
+              message: 'Connection restored. Waiting for the receiver to resume.',
+            }
+            : {}),
+        })
+      }
+    }
     channel.addEventListener('message', (event) => {
       this.receiveQueue = this.receiveQueue
-        .then(() => this.handleData(peerId, channel, event.data))
-        .catch((error: unknown) => {
-          void this.failIncoming(peerId, channel, error)
+        .then(async () => {
+          await this.initialize()
+          await this.handleData(peerId, channel, event.data)
+        })
+        .catch(async (error: unknown) => {
+          if (typeof event.data === 'string') {
+            this.onError(error instanceof Error ? error.message : 'Could not process peer message.')
+            return
+          }
+          try {
+            await this.failIncoming(peerId, channel, error)
+          } catch (failure) {
+            this.onError(
+              failure instanceof Error
+                ? failure.message
+                : 'Could not save or clean up the interrupted transfer.',
+            )
+          }
         })
     })
     channel.addEventListener('close', () => {
-      if (this.channels.get(peerId) === channel) this.channels.delete(peerId)
+      if (this.channels.get(peerId) === channel) {
+        this.channels.delete(peerId)
+        this.peerDeviceIds.delete(peerId)
+      }
+      this.receiveQueue = this.receiveQueue
+        .then(() => this.pausePeer(peerDeviceId, peerId, channel))
+        .catch((error: unknown) => {
+          this.onError(error instanceof Error ? error.message : 'Could not save transfer progress.')
+        })
     })
+    channel.addEventListener('open', () => {
+      void this.handleChannelOpen(peerId, peerDeviceId, channel).catch((error: unknown) => {
+        this.onError(error instanceof Error ? error.message : 'Could not resume the transfer.')
+      })
+    })
+    if (channel.readyState === 'open') {
+      void this.handleChannelOpen(peerId, peerDeviceId, channel).catch((error: unknown) => {
+        this.onError(error instanceof Error ? error.message : 'Could not resume the transfer.')
+      })
+    }
   }
 
-  offerFiles(peerId: string, files: File[]): string {
+  private async restorePendingTransfers(): Promise<void> {
+    const [incomingRecords, outgoingRecords] = await Promise.all([
+      listIncomingResumes(),
+      listOutgoingResumes(),
+    ])
+
+    for (const record of incomingRecords) {
+      try {
+        const offsets = await Promise.all(
+          record.files.map((file) => getResumeOffset(record.transferId, file.index)),
+        )
+        if (offsets.some((offset, index) => offset > BigInt(record.files[index].size))) {
+          throw new Error('Saved progress exceeds the offered file size.')
+        }
+        const incoming: IncomingTransfer = {
+          transferId: record.transferId,
+          peerId: '',
+          senderDeviceId: record.senderDeviceId,
+          files: record.files,
+          accepting: false,
+          saveToFolder: record.saveToFolder,
+          nextFileIndex: 0,
+          offsets: new Map(offsets.map((offset, index) => [index, offset])),
+        }
+        this.incoming.set(record.transferId, incoming)
+        this.update({
+          transferId: record.transferId,
+          peerId: '',
+          files: record.files,
+          direction: 'receiving',
+          status: 'paused',
+          bytesTransferred: Number(offsets.reduce((sum, offset) => sum + offset, 0n)),
+          totalBytes: totalSize(record.files),
+          saveToFolder: record.saveToFolder,
+          message: 'Reconnect the sender and resume this transfer.',
+        })
+      } catch (error) {
+        this.onError(
+          error instanceof Error
+            ? `Could not restore a paused receive: ${error.message}`
+            : 'Could not restore a paused receive.',
+        )
+      }
+    }
+
+    for (const record of outgoingRecords) {
+      const transfer: OutgoingTransfer = {
+        peerId: '',
+        peerDeviceId: record.peerDeviceId,
+        files: undefined,
+        sourceSignature: record.sourceSignature,
+        cancelled: false,
+        abortController: new AbortController(),
+        generation: 0,
+      }
+      this.outgoing.set(record.transferId, transfer)
+      this.update({
+        transferId: record.transferId,
+        peerId: '',
+        files: record.files,
+        direction: 'sending',
+        status: 'paused',
+        bytesTransferred: 0,
+        totalBytes: totalSize(record.files),
+        message: 'Select the original files again, then send to resume.',
+      })
+    }
+  }
+
+  private async handleChannelOpen(
+    peerId: string,
+    peerDeviceId: string,
+    channel: RTCDataChannel,
+  ): Promise<void> {
+    await this.initialize()
+    for (const transfer of this.incoming.values()) {
+      if (transfer.senderDeviceId !== peerDeviceId) continue
+      if (!transfer.channel) {
+        transfer.peerId = peerId
+        transfer.channel = channel
+        const view = this.views.get(transfer.transferId)
+        if (view) this.update({ ...view, peerId })
+      }
+      if (transfer.channel !== channel) continue
+      const rebind = this.channelRebinds.get(transfer.transferId)
+      if (rebind) {
+        try {
+          await rebind
+        } finally {
+          if (this.channelRebinds.get(transfer.transferId) === rebind) {
+            this.channelRebinds.delete(transfer.transferId)
+          }
+        }
+      }
+      if (
+        transfer.sink &&
+        this.views.get(transfer.transferId)?.status === 'paused'
+      ) {
+        await this.resumeIncoming(transfer)
+      }
+    }
+    for (const [transferId, transfer] of this.outgoing) {
+      if (transfer.peerDeviceId !== peerDeviceId || transfer.channel) continue
+      transfer.peerId = peerId
+      transfer.channel = channel
+      const view = this.views.get(transferId)
+      if (view) this.update({ ...view, peerId })
+    }
+  }
+
+  private async pausePeer(
+    peerDeviceId: string,
+    peerId: string,
+    channel: RTCDataChannel,
+  ): Promise<void> {
+    for (const transfer of this.incoming.values()) {
+      if (transfer.senderDeviceId !== peerDeviceId || transfer.channel !== channel) continue
+      transfer.channel = undefined
+      if (transfer.sink) {
+        await transfer.sink.pause()
+        const offsets = await transfer.sink.getOffsets()
+        transfer.offsets = new Map(offsets.map((offset, index) => [index, offset]))
+      }
+      const view = this.views.get(transfer.transferId)
+      if (view) {
+        const bytesTransferred = Number(
+          Array.from(transfer.offsets.values()).reduce((sum, offset) => sum + offset, 0n),
+        )
+        this.update({
+          ...view,
+          peerId: '',
+          status: 'paused',
+          bytesTransferred,
+          message: 'Connection lost. Progress is saved; reconnect to resume.',
+        })
+      }
+    }
+    for (const [transferId, transfer] of this.outgoing) {
+      if (transfer.peerDeviceId !== peerDeviceId || transfer.channel !== channel) continue
+      transfer.channel = undefined
+      const view = this.views.get(transferId)
+      if (view && view.status !== 'complete' && view.status !== 'cancelled') {
+        this.update({
+          ...view,
+          peerId: '',
+          status: 'paused',
+          message: 'Connection lost. Reconnect to resume sending.',
+        })
+      }
+    }
+    if (this.channels.get(peerId) === channel) this.channels.delete(peerId)
+  }
+
+  private async resumeIncoming(transfer: IncomingTransfer): Promise<void> {
+    const channel = transfer.channel
+    if (!transfer.sink || !channel || channel.readyState !== 'open' || transfer.accepting) return
+    transfer.accepting = true
+    try {
+      const offsets = await transfer.sink.getOffsets()
+      transfer.offsets = new Map(offsets.map((offset, index) => [index, offset]))
+      this.sendResumeAccept(transfer, offsets)
+    } finally {
+      transfer.accepting = false
+    }
+  }
+
+  private sendResumeAccept(transfer: IncomingTransfer, offsets: bigint[]): void {
+    if (!transfer.channel || transfer.channel.readyState !== 'open') {
+      throw new Error('Reconnect to the sending device before resuming.')
+    }
+    transfer.nextFileIndex = 0
+    this.sendControl(transfer.channel, {
+      type: 'FILE_BATCH_ACCEPT',
+      transferId: transfer.transferId,
+      offsets: offsets.map((offset, fileIndex) => ({
+        fileIndex,
+        offset: offset.toString(),
+      })),
+    })
+    const view = this.views.get(transfer.transferId)
+    if (view) {
+      this.update({
+        ...view,
+        peerId: transfer.peerId,
+        status: 'transferring',
+        bytesTransferred: Number(offsets.reduce((sum, offset) => sum + offset, 0n)),
+        saveToFolder: transfer.saveToFolder,
+        message: 'Waiting for the sender to resume.',
+      })
+    }
+  }
+
+  private async removeIncomingResume(transferId: string): Promise<void> {
+    if (supportsPersistentStorage()) await deleteResumeData(transferId)
+    await deleteIncomingResume(transferId)
+  }
+
+  async offerFiles(peerId: string, peerDeviceId: string, files: File[]): Promise<string> {
+    await this.initialize()
     const channel = this.openChannel(peerId)
     if (files.length === 0) throw new Error('Choose at least one file.')
     if (files.length > MAX_FILE_COUNT) {
       throw new Error(`Choose ${MAX_FILE_COUNT} files or fewer per transfer.`)
     }
+
+    const filesManifest = sanitizedFiles(files)
+    const signature = sourceSignature(files)
+    const pendingResume = Array.from(this.outgoing.entries())
+      .find(([, transfer]) => transfer.peerDeviceId === peerDeviceId)
+    if (pendingResume && pendingResume[1].sourceSignature !== signature) {
+      throw new Error('Select the same files as the paused transfer to resume it, or cancel that transfer first.')
+    }
     if (Array.from(this.views.values()).some((view) =>
       view.peerId === peerId &&
+      view.direction === 'sending' &&
       (view.status === 'waiting' || view.status === 'transferring'))) {
       throw new Error('Finish or cancel the current transfer before starting another.')
     }
 
-    const filesManifest = sanitizedFiles(files)
-    const transferId = makeTransferId()
+    const transferId = pendingResume?.[0] ?? makeTransferId()
     const view: TransferView = {
       transferId,
       peerId,
@@ -158,65 +544,130 @@ export class FileTransferManager {
     if (new TextEncoder().encode(JSON.stringify({
       type: 'FILE_BATCH_OFFER',
       transferId,
+      senderDeviceId: this.localDeviceId,
       files: filesManifest,
     })).byteLength > CONTROL_MESSAGE_LIMIT) {
       throw new Error('This selection has too many long file names. Send it in smaller batches.')
     }
 
-    this.outgoing.set(transferId, {
+    const transfer: OutgoingTransfer = {
       peerId,
+      peerDeviceId,
       channel,
       files,
+      sourceSignature: signature,
       cancelled: false,
       abortController: new AbortController(),
-    })
+      generation: 0,
+    }
+    const resumeRecord: OutgoingResumeRecord = {
+      transferId,
+      peerDeviceId,
+      files: filesManifest,
+      sourceSignature: signature,
+      savedAt: Date.now(),
+    }
+    await saveOutgoingResume(resumeRecord)
+    this.outgoing.set(transferId, transfer)
     this.update(view)
     try {
-      this.sendControl(channel, { type: 'FILE_BATCH_OFFER', transferId, files: filesManifest })
-    } catch (error) {
-      this.outgoing.delete(transferId)
-      this.setStatus(
+      this.sendControl(channel, {
+        type: 'FILE_BATCH_OFFER',
         transferId,
-        'error',
-        error instanceof Error ? error.message : 'Could not offer these files.',
-      )
+        senderDeviceId: this.localDeviceId,
+        files: filesManifest,
+      })
+    } catch (error) {
+      this.setStatus(transferId, 'paused', 'Waiting to reconnect.')
       throw error
     }
     return transferId
   }
 
   async accept(transferId: string, mode: 'folder' | 'download'): Promise<void> {
+    await this.initialize()
     const transfer = this.incoming.get(transferId)
     if (!transfer) throw new Error('This transfer is no longer available.')
-    if (transfer.accepting || transfer.sink) return
-    const showDirectoryPicker = (window as Window & {
+    if (transfer.accepting) return
+    if (transfer.sink) {
+      const rebind = this.channelRebinds.get(transferId)
+      if (rebind) {
+        await rebind
+        if (this.channelRebinds.get(transferId) === rebind) {
+          this.channelRebinds.delete(transferId)
+        }
+      }
+      await this.resumeIncoming(transfer)
+      return
+    }
+    if (!transfer.channel || transfer.channel.readyState !== 'open') {
+      throw new Error('Reconnect to the sending device before resuming.')
+    }
+    const showDirectoryPicker = (window as {
       showDirectoryPicker?: () => Promise<FileSystemDirectoryHandle>
     }).showDirectoryPicker
-    if (mode === 'folder' && typeof showDirectoryPicker !== 'function') {
-      throw new Error('Folder saving is not supported in this browser.')
-    }
     const needsFolderSink =
-      mode === 'folder' || totalSize(transfer.files) > MEMORY_DOWNLOAD_LIMIT
+      transfer.saveToFolder || mode === 'folder' || totalSize(transfer.files) > MEMORY_DOWNLOAD_LIMIT
     if (needsFolderSink && typeof showDirectoryPicker !== 'function') {
-      throw new Error(
-        'Transfers above 100 MiB need folder saving. Open LAN Bridge over HTTPS in a browser that supports saving to a folder, or send smaller batches.',
-      )
+      if (totalSize(transfer.files) > MEMORY_DOWNLOAD_LIMIT) {
+        throw new Error(
+          'Transfers above 100 MiB need folder saving. Open LAN Bridge over HTTPS in a browser that supports saving to a folder, or send smaller batches.',
+        )
+      }
+      throw new Error('Folder saving is not supported in this browser.')
     }
 
     transfer.accepting = true
     let sink: ReceiveSink | undefined
+    const hadSavedProgress = this.views.get(transferId)?.status === 'paused'
     try {
-      sink = needsFolderSink
-        ? await createDirectorySink()
-        : createDownloadSink(transfer.files)
+      const outputDirectory = needsFolderSink
+        ? await showDirectoryPicker?.call(window)
+        : undefined
+      if (supportsPersistentStorage()) {
+        await saveIncomingResume({
+          transferId,
+          senderDeviceId: transfer.senderDeviceId,
+          files: transfer.files,
+          savedAt: Date.now(),
+          saveToFolder: needsFolderSink,
+        })
+        sink = await createResumableSink(transferId, transfer.files, outputDirectory)
+      } else {
+        sink = outputDirectory
+          ? await createDirectorySink(outputDirectory, transfer.files)
+          : createDownloadSink(transfer.files)
+      }
       transfer.sink = sink
-      const current = this.views.get(transferId)
-      this.sendControl(transfer.channel, { type: 'FILE_BATCH_ACCEPT', transferId })
-      if (current) this.update({ ...current, status: 'transferring' })
+      transfer.saveToFolder = needsFolderSink
+      const offsets = await sink.getOffsets()
+      transfer.offsets = new Map(offsets.map((offset, index) => [index, offset]))
+      this.sendResumeAccept(transfer, offsets)
+      transfer.accepting = false
     } catch (error) {
       transfer.accepting = false
-      transfer.sink = undefined
-      if (sink) await sink.cancel()
+      transfer.sink = sink
+      if (sink) {
+        try {
+          await sink.pause()
+        } catch (cleanupError) {
+          this.onError(
+            cleanupError instanceof Error
+              ? `Could not save partial progress: ${cleanupError.message}`
+              : 'Could not save partial progress.',
+          )
+        }
+      } else if (!hadSavedProgress) {
+        try {
+          await this.removeIncomingResume(transferId)
+        } catch (cleanupError) {
+          this.onError(
+            cleanupError instanceof Error
+              ? `Could not clear partial resume data: ${cleanupError.message}`
+              : 'Could not clear partial resume data.',
+          )
+        }
+      }
       throw error
     }
   }
@@ -224,35 +675,50 @@ export class FileTransferManager {
   decline(transferId: string): void {
     const transfer = this.incoming.get(transferId)
     if (!transfer) return
-    try {
-      this.sendControl(transfer.channel, { type: 'FILE_BATCH_DECLINE', transferId })
-    } catch (error) {
-      this.onError(error instanceof Error ? error.message : 'Could not decline the transfer.')
+    if (transfer.channel?.readyState === 'open') {
+      try {
+        this.sendControl(transfer.channel, { type: 'FILE_BATCH_DECLINE', transferId })
+      } catch (error) {
+        this.onError(error instanceof Error ? error.message : 'Could not decline the transfer.')
+      }
     }
     this.incoming.delete(transferId)
+    if (transfer.sink || this.views.get(transferId)?.status === 'paused') {
+      void this.removeIncomingResume(transferId).catch((error: unknown) => {
+        this.onError(error instanceof Error ? error.message : 'Could not clear the declined transfer.')
+      })
+    }
     this.setStatus(transferId, 'declined')
   }
 
   cancel(transferId: string): void {
     const incoming = this.incoming.get(transferId)
     const outgoing = this.outgoing.get(transferId)
-    const peerId = incoming?.peerId ?? outgoing?.peerId
     const channel = incoming?.channel ?? outgoing?.channel
-    if (!peerId || !channel) return
 
     if (outgoing) {
       outgoing.cancelled = true
+      outgoing.generation += 1
       outgoing.abortController.abort()
-    }
-    if (incoming?.sink) {
-      void incoming.sink.cancel().catch((error: unknown) => {
-        this.onError(error instanceof Error ? error.message : 'Could not clean up cancelled files.')
+      void deleteOutgoingResume(transferId).catch((error: unknown) => {
+        this.onError(error instanceof Error ? error.message : 'Could not clear the paused send state.')
       })
     }
-    try {
-      this.sendControl(channel, { type: 'TRANSFER_CANCEL', transferId })
-    } catch (error) {
-      this.onError(error instanceof Error ? error.message : 'Could not notify the sender.')
+    if (incoming?.sink) {
+      void incoming.sink.cancel().then(() => deleteIncomingResume(transferId)).catch((error: unknown) => {
+        this.onError(error instanceof Error ? error.message : 'Could not clean up cancelled files.')
+      })
+    } else if (incoming) {
+      void this.removeIncomingResume(transferId).catch((error: unknown) => {
+        this.onError(error instanceof Error ? error.message : 'Could not clear the cancelled transfer.')
+      })
+    }
+    if (channel?.readyState === 'open') {
+      try {
+        this.sendControl(channel, { type: 'TRANSFER_CANCEL', transferId })
+      } catch (error) {
+        this.onError(error instanceof Error ? error.message : 'Could not notify the sender.')
+      }
     }
     this.incoming.delete(transferId)
     this.outgoing.delete(transferId)
@@ -276,6 +742,7 @@ export class FileTransferManager {
     channel: RTCDataChannel,
     data: unknown,
   ): Promise<void> {
+    if (this.channels.get(peerId) !== channel) return
     if (typeof data === 'string') {
       await this.handleControl(peerId, channel, data)
       return
@@ -330,14 +797,15 @@ export class FileTransferManager {
       if (transfer.nextFileIndex !== transfer.files.length) {
         throw new Error('Transfer ended before every file was complete.')
       }
-      const downloads = await transfer.sink.finishBatch()
+      let downloads: TransferDownload[] | null
       try {
-        this.sendControl(channel, {
-          type: 'FILE_BATCH_COMPLETE',
-          transferId: transfer.transferId,
-        })
-      } catch {
-        this.onError('Files were saved, but the sender did not receive completion confirmation.')
+        downloads = await transfer.sink.finishBatch()
+      } catch (error) {
+        const saveError = new Error(
+          error instanceof Error ? error.message : 'Could not save the received files.',
+        )
+        saveError.name = 'FinalSaveError'
+        throw saveError
       }
       this.incoming.delete(transfer.transferId)
       const current = this.views.get(transfer.transferId)
@@ -347,6 +815,30 @@ export class FileTransferManager {
           status: 'complete',
           ...(downloads ? { downloads } : {}),
         })
+      }
+      const cleanupErrors: string[] = []
+      try {
+        await deleteIncomingResume(transfer.transferId)
+      } catch (error) {
+        cleanupErrors.push(error instanceof Error ? error.message : 'resume metadata')
+      }
+      if (supportsPersistentStorage()) {
+        try {
+          await deleteResumeData(transfer.transferId)
+        } catch (error) {
+          cleanupErrors.push(error instanceof Error ? error.message : 'staged data')
+        }
+      }
+      if (cleanupErrors.length) {
+        this.onError(`Files were saved, but cleanup failed: ${cleanupErrors.join('; ')}`)
+      }
+      try {
+        this.sendControl(channel, {
+          type: 'FILE_BATCH_COMPLETE',
+          transferId: transfer.transferId,
+        })
+      } catch {
+        this.onError('Files were saved, but the sender did not receive completion confirmation.')
       }
     } else {
       throw new Error('Received an unknown binary frame type.')
@@ -373,7 +865,8 @@ export class FileTransferManager {
       if (
         typeof message.transferId !== 'string' ||
         !message.transferId ||
-        this.views.has(message.transferId) ||
+        typeof message.senderDeviceId !== 'string' ||
+        !message.senderDeviceId ||
         !Array.isArray(message.files) ||
         message.files.length === 0 ||
         message.files.length > MAX_FILE_COUNT ||
@@ -391,15 +884,45 @@ export class FileTransferManager {
         throw new Error('The peer offered an invalid file list.')
       }
 
-      if (Array.from(this.incoming.values()).some((transfer) => transfer.peerId === peerId)) {
-        this.sendControl(channel, { type: 'FILE_BATCH_DECLINE', transferId: message.transferId })
-        return
-      }
-
       const safeFiles = message.files.map((file) => ({
         ...file,
         relativePath: safeRelativePath(file.relativePath),
       }))
+      const connectedDeviceId = this.peerDeviceIds.get(peerId)
+      if (connectedDeviceId && connectedDeviceId !== message.senderDeviceId) {
+        this.sendControl(channel, { type: 'FILE_BATCH_DECLINE', transferId: message.transferId })
+        throw new Error('The transfer sender does not match the paired device.')
+      }
+      const existing = this.incoming.get(message.transferId)
+      if (existing) {
+        if (
+          existing.senderDeviceId !== message.senderDeviceId ||
+          !manifestsMatch(existing.files, safeFiles)
+        ) {
+          this.sendControl(channel, { type: 'FILE_BATCH_DECLINE', transferId: message.transferId })
+          throw new Error('This resume request does not match the saved transfer.')
+        }
+        existing.peerId = peerId
+        existing.channel = channel
+        const view = this.views.get(message.transferId)
+        if (view) {
+          this.update({
+            ...view,
+            peerId,
+            status: 'paused',
+            message: 'Previous progress is available. Resume to continue.',
+          })
+        }
+        if (existing.sink) await this.resumeIncoming(existing)
+        return
+      }
+
+      if (Array.from(this.incoming.values()).some((transfer) =>
+        transfer.senderDeviceId === message.senderDeviceId)) {
+        this.sendControl(channel, { type: 'FILE_BATCH_DECLINE', transferId: message.transferId })
+        return
+      }
+
       if (!Number.isSafeInteger(totalSize(safeFiles))) {
         this.sendControl(channel, { type: 'FILE_BATCH_DECLINE', transferId: message.transferId })
         throw new Error('The peer offered a total file size that is too large to represent.')
@@ -416,11 +939,13 @@ export class FileTransferManager {
       this.incoming.set(message.transferId, {
         transferId: message.transferId,
         peerId,
+        senderDeviceId: message.senderDeviceId,
         channel,
         files: safeFiles,
         accepting: false,
+        saveToFolder: false,
         nextFileIndex: 0,
-        offsets: new Map(),
+        offsets: new Map(safeFiles.map((file) => [file.index, 0n])),
       })
       this.update(view)
       this.onIncomingOffer(view)
@@ -428,12 +953,16 @@ export class FileTransferManager {
     }
     if (message.type === 'FILE_BATCH_ACCEPT') {
       const transfer = this.outgoing.get(message.transferId)
-      if (!transfer || transfer.peerId !== peerId) return
-      void this.sendFiles(message.transferId, transfer)
+      if (!transfer || transfer.peerId !== peerId || !transfer.files) return
+      const offsets = parseResumeOffsets(message.offsets, sanitizedFiles(transfer.files))
+      void this.sendFiles(message.transferId, transfer, offsets)
       return
     }
     if (message.type === 'FILE_BATCH_DECLINE') {
       this.outgoing.delete(message.transferId)
+      void deleteOutgoingResume(message.transferId).catch((error: unknown) => {
+        this.onError(error instanceof Error ? error.message : 'Could not clear the paused send state.')
+      })
       this.setStatus(message.transferId, 'declined')
       return
     }
@@ -443,16 +972,25 @@ export class FileTransferManager {
     }
     if (message.type === 'FILE_BATCH_COMPLETE') {
       this.outgoing.delete(message.transferId)
+      void deleteOutgoingResume(message.transferId).catch((error: unknown) => {
+        this.onError(error instanceof Error ? error.message : 'Could not clear completed transfer state.')
+      })
       this.setStatus(message.transferId, 'complete')
       return
     }
     if (message.type === 'TRANSFER_CANCEL') {
       const incoming = this.incoming.get(message.transferId)
       const outgoing = this.outgoing.get(message.transferId)
-      if (incoming?.sink) await incoming.sink.cancel()
+      if (incoming?.sink) {
+        await incoming.sink.cancel()
+        await deleteIncomingResume(message.transferId)
+      }
+      else if (incoming) await this.removeIncomingResume(message.transferId)
       if (outgoing) {
         outgoing.cancelled = true
+        outgoing.generation += 1
         outgoing.abortController.abort()
+        await deleteOutgoingResume(message.transferId)
       }
       this.incoming.delete(message.transferId)
       this.outgoing.delete(message.transferId)
@@ -460,21 +998,35 @@ export class FileTransferManager {
     }
   }
 
-  private async sendFiles(transferId: string, transfer: OutgoingTransfer): Promise<void> {
+  private async sendFiles(
+    transferId: string,
+    transfer: OutgoingTransfer,
+    resumeOffsets: bigint[],
+  ): Promise<void> {
+    const channel = transfer.channel
+    const files = transfer.files
+    if (!channel || !files) return
+    const generation = ++transfer.generation
     const view = this.views.get(transferId)
     if (!view) return
     try {
-      this.sendControl(transfer.channel, { type: 'FILE_BATCH_START', transferId })
-      this.update({ ...view, status: 'transferring' })
+      this.sendControl(channel, { type: 'FILE_BATCH_START', transferId })
+      let bytesSent = Number(resumeOffsets.reduce((sum, offset) => sum + offset, 0n))
+      this.update({
+        ...view,
+        status: 'transferring',
+        bytesTransferred: bytesSent,
+        message: undefined,
+      })
 
       const chunkSize = Math.max(1024, CHUNK_LIMIT - FRAME_HEADER_SIZE)
-      let bytesSent = 0
-      for (let index = 0; index < transfer.files.length; index += 1) {
-        const file = transfer.files[index]
-        let offset = 0
+      for (let index = 0; index < files.length; index += 1) {
+        const file = files[index]
+        let offset = Number(resumeOffsets[index])
         while (offset < file.size) {
+          if (generation !== transfer.generation) return
           if (transfer.cancelled) return
-          await this.waitForBuffer(transfer.channel, transfer.abortController.signal)
+          await this.waitForBuffer(channel, transfer.abortController.signal)
           const payload = await file.slice(offset, offset + chunkSize).arrayBuffer()
           const frame = encodeBinaryFrame(
             FrameType.DataChunk,
@@ -482,22 +1034,34 @@ export class FileTransferManager {
             BigInt(offset),
             payload,
           )
-          transfer.channel.send(frame)
+          channel.send(frame)
           offset += payload.byteLength
           bytesSent += payload.byteLength
-          this.update({ ...view, status: 'transferring', bytesTransferred: bytesSent })
+          this.update({
+            ...(this.views.get(transferId) ?? view),
+            status: 'transferring',
+            bytesTransferred: bytesSent,
+          })
         }
-        transfer.channel.send(encodeBinaryFrame(FrameType.FileEOF, index, BigInt(offset), new ArrayBuffer(0)))
+        channel.send(encodeBinaryFrame(FrameType.FileEOF, index, BigInt(offset), new ArrayBuffer(0)))
       }
-      transfer.channel.send(encodeBinaryFrame(FrameType.BatchComplete, 0, 0n, new ArrayBuffer(0)))
+      channel.send(encodeBinaryFrame(FrameType.BatchComplete, 0, 0n, new ArrayBuffer(0)))
     } catch (error) {
+      if (generation !== transfer.generation) return
       if (transfer.cancelled) return
+      if (channel.readyState !== 'open') {
+        this.setStatus(transferId, 'paused', 'Connection lost. Reconnect to resume sending.')
+        return
+      }
       this.outgoing.delete(transferId)
       try {
-        this.sendControl(transfer.channel, { type: 'TRANSFER_CANCEL', transferId })
+        this.sendControl(channel, { type: 'TRANSFER_CANCEL', transferId })
       } catch {
         this.onError('Could not notify the receiver that sending failed.')
       }
+      void deleteOutgoingResume(transferId).catch((cleanupError: unknown) => {
+        this.onError(cleanupError instanceof Error ? cleanupError.message : 'Could not clear the failed transfer state.')
+      })
       this.setStatus(
         transferId,
         'error',
@@ -569,14 +1133,57 @@ export class FileTransferManager {
   private async failIncoming(peerId: string, channel: RTCDataChannel, error: unknown): Promise<void> {
     const message = error instanceof Error ? error.message : 'Could not receive data.'
     const transfer = Array.from(this.incoming.values())
-      .find((candidate) => candidate.peerId === peerId)
+      .find((candidate) =>
+        candidate.peerId === peerId &&
+        candidate.channel === channel &&
+        candidate.sink)
     if (transfer) {
+      if (error instanceof Error && error.name === 'FinalSaveError' && transfer.sink) {
+        const offsets = await transfer.sink.getOffsets()
+        transfer.offsets = new Map(offsets.map((offset, index) => [index, offset]))
+        if (supportsPersistentStorage()) transfer.sink = undefined
+        const view = this.views.get(transfer.transferId)
+        if (view) {
+          this.update({
+            ...view,
+            status: 'paused',
+            bytesTransferred: Number(offsets.reduce((sum, offset) => sum + offset, 0n)),
+            message: `All data arrived, but saving failed: ${message}`,
+          })
+        }
+        this.onError(message)
+        return
+      }
+      if (channel.readyState !== 'open') {
+        transfer.channel = undefined
+        if (transfer.sink) {
+          await transfer.sink.pause()
+          const offsets = await transfer.sink.getOffsets()
+          transfer.offsets = new Map(offsets.map((offset, index) => [index, offset]))
+        }
+        const view = this.views.get(transfer.transferId)
+        if (view) {
+          this.update({
+            ...view,
+            peerId: '',
+            status: 'paused',
+            bytesTransferred: Number(
+              Array.from(transfer.offsets.values()).reduce((sum, offset) => sum + offset, 0n),
+            ),
+            message: 'Connection lost. Progress is saved; reconnect to resume.',
+          })
+        }
+        return
+      }
       if (transfer.sink) {
         try {
           await transfer.sink.cancel()
+          await deleteIncomingResume(transfer.transferId)
         } catch (cleanupError) {
           this.onError(cleanupError instanceof Error ? cleanupError.message : 'Could not clean up partial files.')
         }
+      } else {
+        await this.removeIncomingResume(transfer.transferId)
       }
       this.incoming.delete(transfer.transferId)
       try {
@@ -593,15 +1200,15 @@ export class FileTransferManager {
   }
 }
 
-async function createDirectorySink(): Promise<ReceiveSink> {
-  const picker = (window as Window & {
-    showDirectoryPicker?: () => Promise<FileSystemDirectoryHandle>
-  }).showDirectoryPicker
-  if (!picker) throw new Error('Folder saving is unavailable in this browser.')
+const RESUME_CHECKPOINT_BYTES = 8 * 1024 * 1024
 
-  const root = await picker.call(window)
+async function createDirectorySink(
+  root: FileSystemDirectoryHandle,
+  files: FileManifest[],
+): Promise<ReceiveSink> {
   const writers = new Map<number, FileSystemWritableFileStream>()
   const locations = new Map<number, { directory: FileSystemDirectoryHandle; name: string }>()
+  const positions = new Map(files.map((file) => [file.index, 0n]))
   const reservedPaths = new Set<string>()
 
   async function getFileLocation(
@@ -640,25 +1247,42 @@ async function createDirectorySink(): Promise<ReceiveSink> {
   async function getWriter(file: FileManifest): Promise<FileSystemWritableFileStream> {
     let writer = writers.get(file.index)
     if (writer) return writer
-    const location = await getFileLocation(file)
-    locations.set(file.index, location)
+    let location = locations.get(file.index)
+    if (!location) {
+      location = await getFileLocation(file)
+      locations.set(file.index, location)
+    }
     const handle = await location.directory.getFileHandle(location.name, { create: true })
-    writer = await handle.createWritable()
+    writer = await handle.createWritable({
+      keepExistingData: (positions.get(file.index) ?? 0n) > 0n,
+    })
     writers.set(file.index, writer)
     return writer
   }
 
   return {
     async write(file, chunk, offset) {
+      if (offset !== (positions.get(file.index) ?? 0n)) {
+        throw new Error('Received data does not match the saved transfer position.')
+      }
       const writer = await getWriter(file)
       await writer.write({ type: 'write', position: Number(offset), data: chunk })
+      positions.set(file.index, offset + BigInt(chunk.byteLength))
     },
     async finishFile(file) {
-      await (await getWriter(file)).close()
+      const writer = writers.get(file.index) ?? await getWriter(file)
+      await writer.close()
       writers.delete(file.index)
     },
     async finishBatch() {
       return null
+    },
+    async getOffsets() {
+      return files.map((file) => positions.get(file.index) ?? 0n)
+    },
+    async pause() {
+      for (const writer of writers.values()) await writer.close()
+      writers.clear()
     },
     async cancel() {
       for (const writer of writers.values()) await writer.abort()
@@ -671,25 +1295,164 @@ async function createDirectorySink(): Promise<ReceiveSink> {
 }
 
 function createDownloadSink(files: FileManifest[]): ReceiveSink {
-  const chunks = new Map<number, ArrayBuffer[]>(
-    files.map((file) => [file.index, []]),
-  )
+  const chunks = new Map<number, ArrayBuffer[]>(files.map((file) => [file.index, []]))
+  const positions = new Map(files.map((file) => [file.index, 0n]))
 
   return {
-    async write(file, chunk) {
+    async write(file, chunk, offset) {
+      if (offset !== (positions.get(file.index) ?? 0n)) {
+        throw new Error('Received data does not match the saved transfer position.')
+      }
       chunks.get(file.index)?.push(chunk)
+      positions.set(file.index, offset + BigInt(chunk.byteLength))
     },
     async finishFile() {},
     async finishBatch() {
-      const downloads = files.map((file) => {
-        const blob = new Blob(chunks.get(file.index) ?? [], { type: file.mimeType })
-        return { name: file.name, url: URL.createObjectURL(blob) }
-      })
+      const downloads = files.map((file) => ({
+        name: file.name,
+        url: URL.createObjectURL(new Blob(chunks.get(file.index) ?? [], { type: file.mimeType })),
+      }))
       chunks.clear()
       return downloads
     },
+    async getOffsets() {
+      return files.map((file) => positions.get(file.index) ?? 0n)
+    },
+    async pause() {},
     async cancel() {
       chunks.clear()
+      positions.clear()
+    },
+  }
+}
+
+async function createResumableSink(
+  transferId: string,
+  files: FileManifest[],
+  outputDirectory?: FileSystemDirectoryHandle,
+): Promise<ReceiveSink> {
+  const writers = new Map<number, FileSystemWritableFileStream>()
+  const positions = new Map<number, bigint>()
+  const committedPositions = new Map<number, bigint>()
+
+  for (const file of files) {
+    const offset = await getResumeOffset(transferId, file.index)
+    if (offset > BigInt(file.size)) {
+      throw new Error(`Saved progress for "${file.name}" exceeds its file size.`)
+    }
+    positions.set(file.index, offset)
+    committedPositions.set(file.index, offset)
+  }
+
+  async function getWriter(file: FileManifest): Promise<FileSystemWritableFileStream> {
+    let writer = writers.get(file.index)
+    if (writer) return writer
+    const handle = await getResumeFile(transferId, file.index, true)
+    writer = await handle.createWritable({ keepExistingData: true })
+    writers.set(file.index, writer)
+    return writer
+  }
+
+  return {
+    async write(file, chunk, offset) {
+      const expectedOffset = positions.get(file.index) ?? 0n
+      if (offset !== expectedOffset) {
+        throw new Error('Received data does not match the saved transfer position.')
+      }
+      const writer = await getWriter(file)
+      await writer.write({ type: 'write', position: Number(offset), data: chunk })
+      const nextOffset = offset + BigInt(chunk.byteLength)
+      positions.set(file.index, nextOffset)
+      const committedOffset = committedPositions.get(file.index) ?? 0n
+      if (nextOffset - committedOffset >= BigInt(RESUME_CHECKPOINT_BYTES)) {
+        await writer.close()
+        writers.delete(file.index)
+        committedPositions.set(file.index, nextOffset)
+      }
+    },
+    async finishFile(file) {
+      const offset = positions.get(file.index) ?? 0n
+      if (offset !== BigInt(file.size)) {
+        throw new Error(`Received an incomplete file: "${file.name}".`)
+      }
+      let writer = writers.get(file.index)
+      if (!writer) {
+        const handle = await getResumeFile(transferId, file.index, true)
+        writer = await handle.createWritable({ keepExistingData: true })
+        writers.set(file.index, writer)
+      }
+      await writer.close()
+      writers.delete(file.index)
+      committedPositions.set(file.index, offset)
+    },
+    async getOffsets() {
+      const offsets: bigint[] = []
+      for (const file of files) {
+        const position = writers.has(file.index)
+          ? positions.get(file.index) ?? 0n
+          : await getResumeOffset(transferId, file.index)
+        positions.set(file.index, position)
+        committedPositions.set(file.index, position)
+        offsets.push(position)
+      }
+      return offsets
+    },
+    async finishBatch() {
+      if (files.some((file) => (positions.get(file.index) ?? 0n) !== BigInt(file.size))) {
+        throw new Error('Cannot finish a transfer with missing file data.')
+      }
+      if (outputDirectory) {
+        const destination = await createDirectorySink(outputDirectory, files)
+        try {
+          for (const file of files) {
+            const stagedHandle = await getResumeFile(transferId, file.index)
+            const reader = (await stagedHandle.getFile()).stream().getReader()
+            let offset = 0n
+            try {
+              while (true) {
+                const { done, value } = await reader.read()
+                if (done) break
+                const payload = new ArrayBuffer(value.byteLength)
+                new Uint8Array(payload).set(value)
+                await destination.write(file, payload, offset)
+                offset += BigInt(value.byteLength)
+              }
+            } finally {
+              reader.releaseLock()
+            }
+            await destination.finishFile(file)
+          }
+          await destination.finishBatch()
+        } catch (error) {
+          await destination.cancel()
+          throw error
+        }
+        return null
+      }
+
+      const downloads: TransferDownload[] = []
+      for (const file of files) {
+        const stagedHandle = await getResumeFile(transferId, file.index)
+        const stagedFile = await stagedHandle.getFile()
+        const blob = new Blob([stagedFile], { type: file.mimeType })
+        downloads.push({
+          name: file.name,
+          url: URL.createObjectURL(blob),
+        })
+      }
+      return downloads
+    },
+    async pause() {
+      for (const [fileIndex, writer] of writers) {
+        await writer.close()
+        writers.delete(fileIndex)
+        committedPositions.set(fileIndex, positions.get(fileIndex) ?? 0n)
+      }
+    },
+    async cancel() {
+      for (const writer of writers.values()) await writer.abort()
+      writers.clear()
+      await deleteResumeData(transferId)
     },
   }
 }

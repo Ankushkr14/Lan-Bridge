@@ -1,5 +1,6 @@
 export interface PeerSummary {
   peerId: string;
+  deviceId: string;
   deviceName: string;
 }
 

@@ -185,10 +185,6 @@ export class LobbyManager {
         }
       }
     }
-    if (room?.peerIds.size === 0) {
-      clearTimeout(room.timeout);
-      this.rooms.delete(peer.roomCode);
-    }
     peer.roomCode = null;
   }
 
@@ -233,7 +229,11 @@ export class LobbyManager {
   }
 
   private summary(peer: ConnectedPeer): PeerSummary {
-    return { peerId: peer.peerId, deviceName: peer.deviceName };
+    return {
+      peerId: peer.peerId,
+      deviceId: peer.deviceId ?? peer.peerId,
+      deviceName: peer.deviceName,
+    };
   }
 
   private sameLobby(fromPeerId: string, targetPeerId: string): boolean {

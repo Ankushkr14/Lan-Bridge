@@ -7,6 +7,7 @@ LAN Bridge lets devices on the same local network send files directly to each ot
 - Pair devices with a six-digit room code or QR code. Codes expire after 10 minutes.
 - Send multiple files or a folder by choosing files, dropping them on the page, or selecting a folder.
 - Accept or decline incoming file batches. Accepting a batch receives all its files.
+- Resume interrupted transfers from saved progress, including after a page reload in browsers that support persistent browser storage.
 - Share text snippets and mirror screen/audio to a connected device.
 - See connected devices and disconnect them individually.
 
@@ -67,6 +68,12 @@ If the phone cannot open the page, allow Node.js through the computer's firewall
 The app starts a browser download after a transfer completes. If the browser blocks it, use the download link shown in the transfer activity. Mobile browsers may require a tap to save a file. Browsers that support folder access can save a batch directly to a chosen folder. For transfers larger than 100 MiB, the receiver automatically uses folder saving when available, streaming chunks directly to disk.
 
 The individual-download path buffers up to 100 MiB per transfer. To send from Safari and receive a larger transfer in Chrome or Edge, open LAN Bridge over HTTPS on both devices and accept the transfer on the receiving browser; it will ask you to choose a folder. The sender and receiver exchange file data directly over WebRTC; the signaling server does not relay file contents. Browsers without folder-saving support retain the 100 MiB in-memory limit.
+
+## Resume interrupted transfers
+
+If a connection drops, LAN Bridge saves received chunks locally and resumes from the last saved offset when the devices reconnect. Browsers with the Origin Private File System can also restore receive progress after a reload or restart; open the app over HTTPS (or localhost) for this secure-context feature. If the sender reloads, they must choose the original files again to continue; the receiver may need to choose the destination folder again. A browser without persistent file-system storage can resume only while its page remains open.
+
+Resume data stays in the receiving browser and is removed after completion or cancellation. Folder transfers are staged in browser storage before being copied to the chosen folder, so they can temporarily use extra disk space—up to the size of the transfer. Room codes remain available while all devices are disconnected, but expire 10 minutes after creation; if a code has expired, create a new one and pair the devices again.
 
 Some browser features, such as clipboard access and screen sharing, require a secure context. They may be unavailable when the app is opened over plain HTTP from a phone.
 
