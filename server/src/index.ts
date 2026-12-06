@@ -122,12 +122,16 @@ async function handleVisitorCounter(
     response.writeHead(200, { "content-type": "application/json; charset=utf-8" });
     response.end(JSON.stringify({ uniqueVisitors }));
   } catch (error) {
+    const notConfigured = error instanceof Error &&
+      error.message === "Visitor counter storage is not configured.";
     console.error(
       "Visitor counter unavailable:",
       error instanceof Error ? error.message : "unknown error",
     );
     response.writeHead(503, { "content-type": "application/json; charset=utf-8" });
-    response.end(JSON.stringify({ error: "Visitor counter is temporarily unavailable." }));
+    response.end(JSON.stringify({
+      error: notConfigured ? "not_configured" : "Visitor counter is temporarily unavailable.",
+    }));
   }
 }
 

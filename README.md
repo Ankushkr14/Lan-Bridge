@@ -49,13 +49,15 @@ The client sends a small keepalive every five minutes while connected, keeping t
 
 ## Show visitor statistics
 
-The production footer reads the visitor total from [Vercel Web Analytics](https://vercel.com/docs/analytics) through the server-side `api/visitors.ts` function, which calls Vercel's [visitor-count API](https://vercel.com/docs/rest-api/web-analytics/counts-page-views). Enable Web Analytics for the Vercel project, then add these environment variables to the **Production** scope in Vercel project settings and redeploy:
+The footer counts unique browsers using an Upstash Redis database. The Upstash Free plan currently includes 250 MB of data, 10 GB of monthly bandwidth, and 500,000 monthly commands; check [current pricing](https://upstash.com/pricing/redis) for the latest limits.
 
-- `VERCEL_ACCESS_TOKEN` — a Vercel access token with permission to read the project's analytics. Keep it server-side; never expose it with a `VITE_` variable.
-- `VERCEL_ANALYTICS_PROJECT_ID` — the Vercel project ID (starts with `prj_`).
-- `VERCEL_TEAM_ID` — optional; set this when the project belongs to a team.
+Create a Redis database in Upstash, then add these environment variables to the **signaling server** (for example, in Render's environment settings):
 
-Vercel's privacy-preserving visitor identifiers reset daily, so the total represents Vercel Analytics visitors since analytics was enabled, not lifetime-unique people. Analytics data may take time to appear after enabling it. For local `npm run dev:client`, the footer still uses the signaling server endpoint; configure `UPSTASH_REDIS_REST_URL`, `UPSTASH_REDIS_REST_TOKEN`, and `VISITOR_COUNTER_ORIGINS` on that server if you want a local visitor count.
+- `UPSTASH_REDIS_REST_URL` — the database's REST URL.
+- `UPSTASH_REDIS_REST_TOKEN` — the database's REST token. Keep it server-side; never expose it with a `VITE_` variable.
+- `VISITOR_COUNTER_ORIGINS` — comma-separated exact frontend origins, such as `https://lanbridge.vercel.app`.
+
+The server stores a hash of each browser's random ID in a Redis set. Returning browsers do not increase the count; clearing browser storage or using another browser can count as a new visitor. The Vercel Analytics dashboard remains available for time-based analytics, but its daily visitor metric may differ from this persistent counter.
 
 ## Deploy the frontend to Vercel
 

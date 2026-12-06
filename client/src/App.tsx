@@ -25,10 +25,6 @@ function getSignalingUrl(): string {
 }
 
 function getVisitorApiUrl(): string {
-  if (!import.meta.env.DEV) {
-    return new URL('/api/visitors', window.location.origin).toString()
-  }
-
   const url = new URL(getSignalingUrl())
   url.protocol = url.protocol === 'wss:' ? 'https:' : 'http:'
   url.pathname = '/api/visitors'
@@ -298,16 +294,11 @@ function App() {
   useEffect(() => {
     const controller = new AbortController()
     void (async () => {
-      const localCounter = import.meta.env.DEV
       try {
         const response = await fetch(getVisitorApiUrl(), {
-          method: localCounter ? 'POST' : 'GET',
-          ...(localCounter
-            ? {
-              headers: { 'content-type': 'application/json' },
-              body: JSON.stringify({ visitorId: getVisitorId() }),
-            }
-            : {}),
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ visitorId: getVisitorId() }),
           signal: controller.signal,
         })
         const result = await response.json() as {
@@ -1088,8 +1079,8 @@ function App() {
         <div
           className={`footer-visitors footer-visitors-${visitorCountStatus}`}
           title={visitorCountStatus === 'setup'
-            ? 'Configure VERCEL_ACCESS_TOKEN and VERCEL_ANALYTICS_PROJECT_ID in Vercel to show visitor statistics.'
-            : 'Vercel visitor identities are privacy-preserving and reset daily.'}
+            ? 'Configure the Upstash Redis variables on the signaling server to show visitor statistics.'
+            : 'Counts unique browsers. Clearing browser storage may count as a new visitor.'}
           aria-live="polite"
         >
           <span className="footer-visitors-dot" aria-hidden="true" />
